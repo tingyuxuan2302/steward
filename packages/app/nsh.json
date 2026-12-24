@@ -1,0 +1,24 @@
+{
+  "name": "Steward",
+  "id": "dev.personal-agent.app",
+  "version": "0.1.0",
+  "build": 1,
+  "appearance": "system",
+  "theme": "theme.json",
+  "window": {
+    "defaultSize": { "width": 1200, "height": 800 },
+    "minSize": { "width": 860, "height": 560 }
+  },
+  "capabilities": {
+    "network": {
+      "http": [{ "host": "127.0.0.1", "port": 47615 }]
+    },
+    "homeDir": true,
+    "fs": { "read": ["${homeDir}"] },
+    "application": true,
+    "notifications": true,
+    "clipboard": true,
+    "picker": true,
+    "openUrl": { "schemes": ["https", "http"] }
+  }
+}

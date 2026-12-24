@@ -1,0 +1,85 @@
+<!doctype html><meta charset="utf-8"><canvas id="c"></canvas><script>
+const q=new URLSearchParams(location.search),W=+q.get('w'),H=+q.get('h'),N=+q.get('spp');
+const SH=[+q.get('sx'),+q.get('sy')],ZOOM=+q.get('zoom');
+const c=document.getElementById('c');c.width=W;c.height=H;
+const g=c.getContext('webgl2',{preserveDrawingBuffer:true});
+const VS=`#version 300 es
+void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0,1);}`;
+const FS=`#version 300 es
+precision highp float;precision highp int;
+uniform sampler2D prev;uniform vec2 res;uniform vec2 shift;uniform float zoom;uniform int frame;out vec4 o;
+uint s;float rnd(){s=s*747796405u+2891336453u;uint w=((s>>((s>>28)+4u))^s)*277803737u;return float((w>>22)^w)/4294967296.;}
+const float PI=3.14159265;
+float cyl(vec2 q,float r,float y0,float y1,float b){vec2 d=abs(vec2(q.x,q.y-(y0+y1)*.5))-vec2(r,(y1-y0)*.5)+b;return min(max(d.x,d.y),0.)+length(max(d,0.))-b;}
+float smax(float a,float b,float k){float h=max(k-abs(a-b),0.)/k;return max(a,b)+h*h*k*.25;}
+float smin(float a,float b,float k){return -smax(-a,-b,k);}
+// 1 底座 2 铃身 3 按钮 4 铜件
+vec2 map(vec3 p){vec2 q=vec2(length(p.xz),p.y);
+ vec2 r=vec2(cyl(q,1.13,0.,.13,.045),1.);
+ float n=cyl(q,.82,.1,.26,.01);if(n<r.x)r=vec2(n,1.);
+ float d=smax(length(q-vec2(0,-.135))-1.075,.255-q.y,.02);
+ d=smin(d,length(q-vec2(1.,.275))-.026,.05);if(d<r.x)r=vec2(d,2.);
+ float t=min(cyl(q,.2,.925,.965,.015),cyl(q,.062,.9,1.1,.005));if(t<r.x)r=vec2(t,4.);
+ float b=cyl(q,.165,1.045,1.15,.045);if(b<r.x)r=vec2(b,3.);return r;}
+vec3 nrm(vec3 p){vec2 e=vec2(6e-4,-6e-4);return normalize(e.xyy*map(p+e.xyy).x+e.yyx*map(p+e.yyx).x+e.yxy*map(p+e.yxy).x+e.xxx*map(p+e.xxx).x);}
+float box(vec2 p,vec2 c,vec2 h,float f){vec2 d=abs(p-c)-h;return (1.-smoothstep(-f,f,d.x))*(1.-smoothstep(-f,f,d.y));}
+const vec3 BG=vec3(.0125,.0135,.0145);
+vec3 env(vec3 d){float az=atan(d.x,d.z),el=asin(clamp(d.y,-1.,1.));
+ vec3 col=mix(vec3(.022,.024,.027),vec3(.010),smoothstep(0.,.9,el));
+ col+=vec3(1.55,1.6,1.7)*box(vec2(az,el),vec2(-1.25,.62),vec2(.34,.44),.12)*smoothstep(-.1,1.1,el)*1.5;   // 左前主柔光箱
+ col+=vec3(1.5,1.6,1.8)*box(vec2(az,el),vec2(1.9,.5),vec2(.13,.48),.06);     // 右侧窄条轮廓光
+ if(d.y>0.)col+=vec3(1.25,1.3,1.4)*box(d.xz/d.y,vec2(0.,-1.9),vec2(1.5,.35),.25);         // 顶后方大灯
+ return col;}
+vec3 cosd(vec3 n){float a=rnd()*2.*PI,z=rnd()*2.-1.,r=sqrt(1.-z*z);return normalize(n*1.0001+vec3(r*cos(a),r*sin(a),z));}
+vec3 rough(vec3 r,float k){float a=rnd()*2.*PI,z=rnd()*2.-1.,m=sqrt(1.-z*z);return normalize(r+vec3(m*cos(a),m*sin(a),z)*k*sqrt(rnd()));}
+void main(){s=uint(gl_FragCoord.x)*1973u+uint(gl_FragCoord.y)*9277u+uint(frame)*26699u+1u;rnd();rnd();
+ vec2 uv=(gl_FragCoord.xy+vec2(rnd(),rnd())-.5*res)/res.y-shift;
+ vec3 ta=vec3(0,.53,0),ro=vec3(0.,2.15,7.6),f=normalize(ta-ro),x=normalize(cross(f,vec3(0,1,0))),y=cross(x,f);
+ vec3 rd=normalize(f*zoom+uv.x*x+uv.y*y);
+ float fd=length(ro-ta)-.75;vec3 fp=ro+rd*fd/dot(rd,f);float la=rnd()*2.*PI,lr=.05*sqrt(rnd());ro+=(x*cos(la)+y*sin(la))*lr;rd=normalize(fp-ro);
+ vec3 col=vec3(0),th=vec3(1);
+ for(int b=0;b<7;b++){
+  float t=1e9,m=0.;if(rd.y<-1e-4){t=-ro.y/rd.y;m=9.;}
+  vec3 oc=ro-vec3(0,.5,0);float B=dot(oc,rd),C=dot(oc,oc)-1.75,D=B*B-C;
+  if(D>0.){float a=max(-B-sqrt(D),0.),e=min(-B+sqrt(D),t);for(int i=0;i<140&&a<e;i++){vec2 h=map(ro+rd*a);if(h.x<3e-4){t=a;m=h.y;break;}a+=h.x*.92;}}
+  if(m==0.){col+=th*(b==0?BG:env(rd));break;}
+  vec3 p=ro+rd*t;
+  if(m==9.){
+   float fog=smoothstep(3.,17.,length(p.xz));
+   if(b==0&&rnd()<fog){col+=th*BG;break;}
+   vec3 n=vec3(0,1,0);float fr=.10+.6*pow(1.-max(-rd.y,0.),5.);
+   if(rnd()<fr)rd=rough(reflect(rd,n),.07);else{th*=vec3(.085,.088,.092);rd=cosd(n);}
+   ro=p+n*1e-3;continue;}
+  vec3 n=nrm(p);float cs=max(dot(-rd,n),0.),k5=pow(1.-cs,5.);
+  if(m==3.){col+=th*(b==0?mix(vec3(1.5,.20,.004),vec3(2.1,.40,.015),cs):vec3(11.,2.5,.18));break;}
+  if(m==2.){vec3 F=mix(vec3(.30,.305,.32),vec3(1),k5);th*=F;rd=rough(reflect(rd,n),.018);}
+  else if(m==4.){th*=mix(vec3(.80,.78,.74),vec3(1),k5);rd=rough(reflect(rd,n),.10);}
+  else{float F=.05+.95*k5;if(rnd()<F)rd=rough(reflect(rd,n),.14);else{th*=vec3(.018);rd=cosd(n);}}
+  if(dot(rd,n)<=0.)break;ro=p+n*2e-3;
+  if(b>3){float pr=max(th.x,max(th.y,th.z));if(rnd()>pr)break;th/=pr;}
+ }
+ if(any(isnan(col)))col=vec3(0);col=min(col,vec3(14));
+ o=mix(texelFetch(prev,ivec2(gl_FragCoord.xy),0),vec4(col,1),1./float(frame+1));}`;
+const TM=`#version 300 es
+precision highp float;uniform sampler2D prev;uniform vec2 res;out vec4 o;
+vec3 A(vec3 x){return clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.);}
+void main(){ivec2 p=ivec2(gl_FragCoord.xy);vec3 c=texelFetch(prev,p,0).rgb;
+ vec3 b=vec3(0);float w=0.;float R=res.y*.075;float jr=6.2832*fract(sin(dot(gl_FragCoord.xy,vec2(39.346,11.135)))*43758.5453); // 按钮的柔和光晕
+ for(int i=0;i<900;i++){float a=float(i)*2.39996+jr,r=sqrt(float(i)/900.)*R*2.2;vec2 q=clamp(vec2(p)+vec2(cos(a),sin(a))*r,vec2(0),res-1.);vec3 v=texelFetch(prev,ivec2(q),0).rgb;float k=exp(-r*r/(R*R));b+=max(v-vec3(1.45,9.,9.),0.)*step(v.b,.3)*step(res.y*.3,q.y)*k;w+=k;}
+ c+=(1.-smoothstep(.6,1.4,c.r)*step(c.b,.3))*b.x/w*vec3(1.25,.34,.035);
+ c=pow(A(c*1.25),vec3(1./2.2));
+ float n=fract(sin(dot(gl_FragCoord.xy,vec2(12.9898,78.233)))*43758.5453)-.5;o=vec4(c+n/200.,1);}`;
+function prog(f){const p=g.createProgram();for(const[t,s]of[[g.VERTEX_SHADER,VS],[g.FRAGMENT_SHADER,f]]){const h=g.createShader(t);g.shaderSource(h,s);g.compileShader(h);if(!g.getShaderParameter(h,g.COMPILE_STATUS))throw g.getShaderInfoLog(h);g.attachShader(p,h)}g.linkProgram(p);return p}
+const post=(b)=>fetch('/done',{method:'POST',body:b});
+(async()=>{try{
+ g.getExtension('EXT_color_buffer_float');const P=prog(FS),T=prog(TM);
+ const mk=()=>{const t=g.createTexture();g.bindTexture(g.TEXTURE_2D,t);g.texStorage2D(g.TEXTURE_2D,1,g.RGBA32F,W,H);g.texParameteri(g.TEXTURE_2D,g.TEXTURE_MIN_FILTER,g.NEAREST);g.texParameteri(g.TEXTURE_2D,g.TEXTURE_MAG_FILTER,g.NEAREST);const f=g.createFramebuffer();g.bindFramebuffer(g.FRAMEBUFFER,f);g.framebufferTexture2D(g.FRAMEBUFFER,g.COLOR_ATTACHMENT0,g.TEXTURE_2D,t,0);return[t,f]};
+ let a=mk(),b=mk();g.viewport(0,0,W,H);
+ const u=(p,n)=>g.getUniformLocation(p,n);g.useProgram(P);g.uniform2f(u(P,'res'),W,H);g.uniform2f(u(P,'shift'),...SH);g.uniform1f(u(P,'zoom'),ZOOM);
+ const px=new Float32Array(4);
+ for(let i=0;i<N;i++){g.bindTexture(g.TEXTURE_2D,a[0]);g.bindFramebuffer(g.FRAMEBUFFER,b[1]);g.uniform1i(u(P,'frame'),i);g.drawArrays(g.TRIANGLES,0,3);[a,b]=[b,a];
+  if(i%4==3){g.readPixels(0,0,1,1,g.RGBA,g.FLOAT,px);await new Promise(r=>setTimeout(r))}}
+ g.useProgram(T);g.uniform2f(u(T,'res'),W,H);g.bindFramebuffer(g.FRAMEBUFFER,null);g.bindTexture(g.TEXTURE_2D,a[0]);g.drawArrays(g.TRIANGLES,0,3);
+ c.toBlob(post);
+}catch(e){post('ERR '+e)}})();
+</script>

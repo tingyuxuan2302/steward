@@ -1,0 +1,3 @@
+#!/bin/sh
+# 推送前扫描要推的每个提交有没有私有信息；安装：npm run hooks:install
+exec node "$(git rev-parse --show-toplevel)/scripts/check-private.ts" --pre-push "$1"

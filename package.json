@@ -1,0 +1,13 @@
+{
+  "name": "personal-agent",
+  "private": true,
+  "type": "module",
+  "workspaces": ["packages/protocol", "packages/agentd"],
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "test": "npm test -w packages/agentd",
+    "build": "npm run build -w packages/agentd",
+    "check:private": "node scripts/check-private.ts",
+    "hooks:install": "git config core.hooksPath .githooks"
+  }
+}

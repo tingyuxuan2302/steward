@@ -1,0 +1,20 @@
+# Steward 的 Slack App 配置清单
+# 用法：https://api.slack.com/apps → Create New App → From a manifest → 选你的 workspace → 粘贴本文件
+# 装好后在 OAuth & Permissions 页复制 User OAuth Token（xoxp-…），运行 `agentd slack login` 存进钥匙串。
+display_information:
+  name: Steward
+  description: 我的私人助理：读私信和 @我 的消息，以我的身份回复
+oauth_config:
+  scopes:
+    user:
+      - search:read        # 发现新的私信与 @我
+      - chat:write         # 以我的身份回复、给自己发提醒
+      - channels:history   # 读公开频道线程上下文
+      - groups:history     # 读私有频道线程上下文
+      - im:history         # 读私信上下文
+      - mpim:history       # 读群私信上下文
+      - users:read         # 把用户 ID 显示成名字
+settings:
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false

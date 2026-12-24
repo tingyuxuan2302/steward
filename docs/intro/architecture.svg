@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1030" viewBox="0 0 1600 1030" font-family="PingFang SC, -apple-system, system-ui, sans-serif">
+<rect x="0" y="0" width="1600" height="1030" rx="0" fill="#fff" stroke="#fff" stroke-width="1.5"/>
+<text x="40" y="56" font-size="30" fill="#171717" font-weight="700" text-anchor="start">Steward 产品架构</text>
+<text x="1560" y="54" font-size="17" fill="#6b6b6b" font-weight="400" text-anchor="end">调度和数据都在你自己的 Mac 上，模型用 Claude</text>
+<rect x="300" y="86" width="1000" height="118" rx="16" fill="#171717" stroke="#171717" stroke-width="1.5"/>
+<text x="324" y="118" font-size="19" fill="#fff" font-weight="700" text-anchor="start">你 · 桌面客户端</text>
+<rect x="324" y="132" width="229" height="56" rx="9" fill="#2b2b2b"/>
+<text x="438" y="156" font-size="16" fill="#fff" font-weight="600" text-anchor="middle">今日</text>
+<text x="438" y="177" font-size="13" fill="#b5b5b5" font-weight="400" text-anchor="middle">派活、日程、待办</text>
+<rect x="565" y="132" width="229" height="56" rx="9" fill="#2b2b2b"/>
+<text x="679" y="156" font-size="16" fill="#fff" font-weight="600" text-anchor="middle">待你决定</text>
+<text x="679" y="177" font-size="13" fill="#b5b5b5" font-weight="400" text-anchor="middle">改两笔就能发</text>
+<rect x="806" y="132" width="229" height="56" rx="9" fill="#2b2b2b"/>
+<text x="920" y="156" font-size="16" fill="#fff" font-weight="600" text-anchor="middle">对话 / 终端 / 改动</text>
+<text x="920" y="177" font-size="13" fill="#b5b5b5" font-weight="400" text-anchor="middle">随时接手</text>
+<rect x="1047" y="132" width="229" height="56" rx="9" fill="#2b2b2b"/>
+<text x="1161" y="156" font-size="16" fill="#fff" font-weight="600" text-anchor="middle">流水 / 搜索</text>
+<text x="1161" y="177" font-size="13" fill="#b5b5b5" font-weight="400" text-anchor="middle">它做过什么</text>
+<line x1="620" y1="204" x2="620" y2="262" stroke="#171717" stroke-width="2.5"/>
+<polygon points="614,254 626,254 620,265.2" fill="#171717"/>
+<text x="608" y="240" font-size="16" fill="#171717" font-weight="600" text-anchor="end">派活、拍板</text>
+<line x1="980" y1="266" x2="980" y2="210" stroke="#b45309" stroke-width="2.5"/>
+<polygon points="974,218 986,218 980,206.8" fill="#b45309"/>
+<text x="994" y="240" font-size="16" fill="#b45309" font-weight="600" text-anchor="start">要你定的、做完的</text>
+<rect x="300" y="268" width="1000" height="584" rx="16" fill="#fafafa" stroke="#a3a3a3" stroke-width="2"/>
+<text x="324" y="300" font-size="19" fill="#171717" font-weight="700" text-anchor="start">agentd · 常驻后台</text>
+<rect x="324" y="318" width="952" height="108" rx="12" fill="#f3efff" stroke="#f3efff" stroke-width="1.5"/>
+<text x="384" y="379.0" font-size="21" fill="#6d28d9" font-weight="700" text-anchor="middle">接活</text>
+<rect x="450" y="332" width="262" height="80" rx="10" fill="#fff" stroke="#d9d9d9" stroke-width="1.5"/>
+<text x="581.0" y="365.0" font-size="18" fill="#171717" font-weight="600" text-anchor="middle">攒消息、套剧本</text>
+<text x="581.0" y="391.0" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="middle">连发几条合成一件</text>
+<rect x="724" y="332" width="262" height="80" rx="10" fill="#fff" stroke="#d9d9d9" stroke-width="1.5"/>
+<text x="855.0" y="365.0" font-size="18" fill="#171717" font-weight="600" text-anchor="middle">认出是哪件事</text>
+<text x="855.0" y="391.0" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="middle">一件事一条对话</text>
+<rect x="998" y="332" width="262" height="80" rx="10" fill="#fff" stroke="#d9d9d9" stroke-width="1.5"/>
+<text x="1129.0" y="365.0" font-size="18" fill="#171717" font-weight="600" text-anchor="middle">排队</text>
+<text x="1129.0" y="391.0" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="middle">同时跑几个可配</text>
+<line x1="384" y1="426" x2="384" y2="446" stroke="#171717" stroke-width="2.5"/>
+<polygon points="378,438 390,438 384,449.2" fill="#171717"/>
+<rect x="324" y="450" width="952" height="108" rx="12" fill="#ecfdf3" stroke="#ecfdf3" stroke-width="1.5"/>
+<text x="384" y="511.0" font-size="21" fill="#15803d" font-weight="700" text-anchor="middle">干活</text>
+<rect x="450" y="464" width="262" height="80" rx="10" fill="#fff" stroke="#d9d9d9" stroke-width="1.5"/>
+<text x="581.0" y="497.0" font-size="18" fill="#171717" font-weight="600" text-anchor="middle">Claude Code 终端</text>
+<text x="581.0" y="523.0" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="middle">一个任务一个</text>
+<rect x="724" y="464" width="262" height="80" rx="10" fill="#fff" stroke="#d9d9d9" stroke-width="1.5"/>
+<text x="855.0" y="497.0" font-size="18" fill="#171717" font-weight="600" text-anchor="middle">独立 worktree</text>
+<text x="855.0" y="523.0" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="middle">分支由你定</text>
+<rect x="998" y="464" width="262" height="80" rx="10" fill="#fff" stroke="#d9d9d9" stroke-width="1.5"/>
+<text x="1129.0" y="497.0" font-size="18" fill="#171717" font-weight="600" text-anchor="middle">你的 skills / MCP</text>
+<text x="1129.0" y="523.0" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="middle">分诊时只带必需的</text>
+<line x1="384" y1="558" x2="384" y2="578" stroke="#171717" stroke-width="2.5"/>
+<polygon points="378,570 390,570 384,581.2" fill="#171717"/>
+<rect x="324" y="582" width="952" height="108" rx="12" fill="#fff7e6" stroke="#fff7e6" stroke-width="1.5"/>
+<text x="384" y="643.0" font-size="21" fill="#b45309" font-weight="700" text-anchor="middle">守住</text>
+<rect x="450" y="596" width="262" height="80" rx="10" fill="#fff" stroke="#d9d9d9" stroke-width="1.5"/>
+<text x="581.0" y="629.0" font-size="18" fill="#171717" font-weight="600" text-anchor="middle">执行前</text>
+<text x="581.0" y="655.0" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="middle">解析命令，拦或问你</text>
+<rect x="724" y="596" width="262" height="80" rx="10" fill="#fff" stroke="#d9d9d9" stroke-width="1.5"/>
+<text x="855.0" y="629.0" font-size="18" fill="#171717" font-weight="600" text-anchor="middle">执行时</text>
+<text x="855.0" y="655.0" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="middle">git pre-push 兜底</text>
+<rect x="998" y="596" width="262" height="80" rx="10" fill="#fff" stroke="#d9d9d9" stroke-width="1.5"/>
+<text x="1129.0" y="629.0" font-size="18" fill="#171717" font-weight="600" text-anchor="middle">记账</text>
+<text x="1129.0" y="655.0" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="middle">先记后做，结果回填</text>
+<rect x="324" y="714" width="952" height="108" rx="12" fill="#eaf6fd" stroke="#eaf6fd" stroke-width="1.5"/>
+<text x="384" y="775.0" font-size="21" fill="#0369a1" font-weight="700" text-anchor="middle">不掉线</text>
+<rect x="450" y="728" width="262" height="80" rx="10" fill="#fff" stroke="#d9d9d9" stroke-width="1.5"/>
+<text x="581.0" y="761.0" font-size="18" fill="#171717" font-weight="600" text-anchor="middle">等人</text>
+<text x="581.0" y="787.0" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="middle">对方回了接着做</text>
+<rect x="724" y="728" width="262" height="80" rx="10" fill="#fff" stroke="#d9d9d9" stroke-width="1.5"/>
+<text x="855.0" y="761.0" font-size="18" fill="#171717" font-weight="600" text-anchor="middle">重启 / 断网</text>
+<text x="855.0" y="787.0" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="middle">续同一个会话</text>
+<rect x="998" y="728" width="262" height="80" rx="10" fill="#fff" stroke="#d9d9d9" stroke-width="1.5"/>
+<text x="1129.0" y="761.0" font-size="18" fill="#171717" font-weight="600" text-anchor="middle">合盖</text>
+<text x="1129.0" y="787.0" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="middle">真醒了再跑</text>
+<rect x="40" y="268" width="200" height="584" rx="16" fill="#fff" stroke="#d9d9d9" stroke-width="1.5"/>
+<text x="140" y="300" font-size="19" fill="#171717" font-weight="700" text-anchor="middle">活从哪来</text>
+<rect x="54" y="318" width="172" height="91" rx="10" fill="#fff" stroke="#d9d9d9" stroke-width="1.5"/>
+<text x="140.0" y="356.5" font-size="18" fill="#171717" font-weight="600" text-anchor="middle">你</text>
+<text x="140.0" y="382.5" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="middle">一句话派活</text>
+<rect x="54" y="423" width="172" height="91" rx="10" fill="#fff" stroke="#d9d9d9" stroke-width="1.5"/>
+<text x="140.0" y="461.5" font-size="18" fill="#171717" font-weight="600" text-anchor="middle">Slack</text>
+<text x="140.0" y="487.5" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="middle">私信、@ 你</text>
+<rect x="54" y="528" width="172" height="91" rx="10" fill="#fff" stroke="#d9d9d9" stroke-width="1.5"/>
+<text x="140.0" y="566.5" font-size="18" fill="#171717" font-weight="600" text-anchor="middle">Meegle</text>
+<text x="140.0" y="592.5" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="middle">需求、缺陷、排期</text>
+<rect x="54" y="633" width="172" height="91" rx="10" fill="#fff" stroke="#d9d9d9" stroke-width="1.5"/>
+<text x="140.0" y="671.5" font-size="18" fill="#171717" font-weight="600" text-anchor="middle">Google 日历</text>
+<text x="140.0" y="697.5" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="middle">只读</text>
+<rect x="54" y="738" width="172" height="91" rx="10" fill="#fff" stroke="#d9d9d9" stroke-width="1.5"/>
+<text x="140.0" y="776.5" font-size="18" fill="#171717" font-weight="600" text-anchor="middle">定时</text>
+<text x="140.0" y="802.5" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="middle">周报、到点提醒</text>
+<rect x="1360" y="268" width="200" height="584" rx="16" fill="#fff" stroke="#d9d9d9" stroke-width="1.5"/>
+<text x="1460" y="300" font-size="19" fill="#171717" font-weight="700" text-anchor="middle">活干到哪去</text>
+<rect x="1374" y="318" width="172" height="91" rx="10" fill="#fff" stroke="#d9d9d9" stroke-width="1.5"/>
+<text x="1460.0" y="356.5" font-size="18" fill="#171717" font-weight="600" text-anchor="middle">Git / GitLab</text>
+<text x="1460.0" y="382.5" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="middle">推功能分支</text>
+<rect x="1374" y="423" width="172" height="91" rx="10" fill="#fff" stroke="#d9d9d9" stroke-width="1.5"/>
+<text x="1460.0" y="461.5" font-size="18" fill="#171717" font-weight="600" text-anchor="middle">Slack</text>
+<text x="1460.0" y="487.5" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="middle">回到原会话</text>
+<rect x="1374" y="528" width="172" height="91" rx="10" fill="#fff" stroke="#d9d9d9" stroke-width="1.5"/>
+<text x="1460.0" y="566.5" font-size="18" fill="#171717" font-weight="600" text-anchor="middle">浏览器</text>
+<text x="1460.0" y="592.5" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="middle">页面走查</text>
+<rect x="1374" y="633" width="172" height="91" rx="10" fill="#fff" stroke="#d9d9d9" stroke-width="1.5"/>
+<text x="1460.0" y="671.5" font-size="18" fill="#171717" font-weight="600" text-anchor="middle">MCP / CLI</text>
+<text x="1460.0" y="697.5" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="middle">公司内部系统</text>
+<rect x="1374" y="738" width="172" height="91" rx="10" fill="#fff" stroke="#d9d9d9" stroke-width="1.5"/>
+<text x="1460.0" y="776.5" font-size="18" fill="#171717" font-weight="600" text-anchor="middle">合并 MR</text>
+<text x="1460.0" y="802.5" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="middle">只能你来</text>
+<line x1="240" y1="372" x2="318" y2="372" stroke="#6d28d9" stroke-width="2.5"/>
+<polygon points="310,366 310,378 321.2,372" fill="#6d28d9"/>
+<line x1="1276" y1="636.0" x2="1354" y2="636.0" stroke="#b45309" stroke-width="2.5"/>
+<polygon points="1346,630.0 1346,642.0 1357.2,636.0" fill="#b45309"/>
+<line x1="1360" y1="768.0" x2="1282" y2="768.0" stroke="#0369a1" stroke-width="2.5"/>
+<polygon points="1290,762.0 1290,774.0 1278.8,768.0" fill="#0369a1"/>
+<text x="1318" y="624.0" font-size="14" fill="#b45309" font-weight="600" text-anchor="middle">放行</text>
+<text x="1318" y="756.0" font-size="14" fill="#0369a1" font-weight="600" text-anchor="middle">回音</text>
+<line x1="800" y1="852" x2="800" y2="886" stroke="#171717" stroke-width="2.5"/>
+<polygon points="794,878 806,878 800,889.2" fill="#171717"/>
+<rect x="300" y="892" width="1000" height="100" rx="16" fill="#fff" stroke="#a3a3a3" stroke-width="2"/>
+<text x="324" y="924" font-size="18" fill="#171717" font-weight="700" text-anchor="start">本地数据 ~/.personal-agent</text>
+<text x="324" y="953" font-size="16" fill="#171717" font-weight="600" text-anchor="start">ledger.sqlite</text>
+<text x="324" y="975" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="start">任务、动作、决定、待办</text>
+<text x="565" y="953" font-size="16" fill="#171717" font-weight="600" text-anchor="start">transcripts/</text>
+<text x="565" y="975" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="start">完整执行日志</text>
+<text x="806" y="953" font-size="16" fill="#171717" font-weight="600" text-anchor="start">playbooks/</text>
+<text x="806" y="975" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="start">你的剧本，不进仓库</text>
+<text x="1047" y="953" font-size="16" fill="#171717" font-weight="600" text-anchor="start">config.yaml</text>
+<text x="1047" y="975" font-size="14" fill="#6b6b6b" font-weight="400" text-anchor="start">仓库、受保护分支、并发数</text>
+</svg>

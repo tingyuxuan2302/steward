@@ -1,0 +1,24 @@
+# 示例剧本：回答 Slack 私信和 @我 里的代码问题。
+# 复制到 ~/.personal-agent/playbooks/ 并按你的仓库修改。可用变量：
+# {{text}} {{userName}} {{where}} {{channelName}} {{permalink}} {{thread}} {{isDm}}
+id: slack-code-qa
+trigger:
+  source: slack
+  dm: true
+  mention: true
+# model: claude-sonnet-5-6   # 想省钱可以给这个剧本换便宜的模型
+cwd: ~/code
+prompt: |
+  {{userName}} 在 {{where}} 给我发了一条 Slack 消息（{{permalink}}）：
+
+  {{text}}
+
+  线程里之前的内容：
+  {{thread}}
+
+  你代表我处理这条消息：
+  1. 如果是在问代码（某个字段/逻辑/报错从哪来），到 ~/code 下的仓库里查清楚，用 reply_slack 回一段对方能直接看懂的话，
+     不要客套，不要长篇，必要时附文件路径。只读代码，不要修改、提交或切换分支。
+  2. 看不出对方问的是哪个环境或分支时，用 reply_slack 反问对方，不要猜。
+  3. 涉及排期、工期、优先级、要不要改需求，或者查不到确定答案时，不要回复，用 request_decision 交给我，附上你建议的回复。
+  4. 不是代码问题、也不需要我处理的消息，什么都不做，直接结束。
