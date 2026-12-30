@@ -51,6 +51,39 @@ test('recoverInterrupted marks pending actions unknown', () => {
   expect(ledger.listActivity({ limit: 5 }).some((x) => x.kind === 'action_failed' && x.text.includes('结果未知'))).toBe(true)
 })
 
+const logResult = (id: string, content: unknown, o: { error?: boolean; denial?: string } = {}) =>
+  ledger.appendTranscript(t.id, {
+    type: 'user',
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content, is_error: o.error }] },
+    ...(o.denial ? { toolDenialKind: o.denial } : {}),
+  })
+const unknowns = () => ledger.listActivity({ limit: 20 }).filter((x) => x.text.includes('结果未知'))
+
+test('重启恢复时，执行日志里有明确结果的动作按结果回填，不算结果未知', () => {
+  start('tu-denied')
+  start('tu-ok')
+  // 发起调用的那行也带 id，不能当成结果
+  ledger.appendTranscript(t.id, { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tu-denied' }] } })
+  logResult('tu-denied', "Couldn't determine which page this action targets.", { error: true, denial: 'permission-rule' })
+  logResult('tu-ok', [{ type: 'text', text: '好了' }])
+  ledger.recoverInterrupted()
+  const [denied, ok] = ledger.listActions(t.id)
+  expect(denied).toMatchObject({ status: 'error', output: "Couldn't determine which page this action targets." })
+  expect(ok).toMatchObject({ status: 'ok', output: '[{"type":"text","text":"好了"}]' })
+  expect(unknowns()).toEqual([])
+})
+
+test('日志里写的是「被中断、结果不明」或没有结果的，仍然算结果未知', () => {
+  const text = "[Tool call interrupted: the session ended before this call's result was recorded, so its outcome is unknown."
+  for (const id of ['tu-a', 'tu-b', 'tu-c', 'tu-d']) start(id)
+  logResult('tu-a', text, { error: true, denial: 'interrupted' })
+  logResult('tu-b', text, { error: true })
+  logResult('tu-c', '[Request interrupted by user for tool use]', { error: true })
+  ledger.recoverInterrupted()
+  expect(ledger.listActions(t.id).map((a) => a.status)).toEqual(['unknown', 'unknown', 'unknown', 'unknown'])
+  expect(unknowns()).toHaveLength(4)
+})
+
 test('blocked actions carry status blocked', () => {
   const a = ledger.recordAction({ taskId: t.id, kind: 'bash', tool: 'Bash', inputSummary: 's', input: '{}', output: null, blocked: true, blockReason: 'r' })
   expect(a.status).toBe('blocked')

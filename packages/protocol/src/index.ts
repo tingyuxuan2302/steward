@@ -31,6 +31,12 @@ export interface SlackTrigger {
   model: string | null;
 }
 
+/**
+ * 任务为什么还在排队：paused 你暂停了；asleep 电脑没真醒着；same_object 同一件事（objectKey）的上一个任务还在跑；
+ * limit 同时执行的任务到 maxConcurrency 了；compacting 已经轮到它，上下文快满了、正在先压缩
+ */
+export type QueuedFor = "paused" | "asleep" | "same_object" | "limit" | "compacting";
+
 export interface Task {
   id: string;
   source: TaskSource;
@@ -59,6 +65,8 @@ export interface Task {
   waitingFor?: string | null;
   /** 这一轮说完了、在等后台活（后台命令、Monitor 监听、后台子 agent）回来再接着做：值是在等什么；它重新动起来或不再运行时清空。老版本 agentd 没有 */
   waitingBackground?: string | null;
+  /** 排队中（queued）时在等什么；不再排队时清空，刚入队还没判定时为 null。老版本 agentd 没有 */
+  queuedFor?: QueuedFor | null;
   /** 从侧边栏移除的时间（只是不在侧边栏显示，任务和历史都还在）；再次开跑时清空。老版本 agentd 没有 */
   dismissedAt?: string | null;
   /** claude 在终端里弹了确认框等你点头（护栏要求你确认的操作，例如用你的身份发 Slack）；点了、这一轮结束或任务不再运行时清空。老版本 agentd 没有 */
@@ -276,6 +284,8 @@ export interface SlackInboxItem {
   startsAt: string | null;
   /** 在等哪个任务结束（同一会话上一条还没处理完） */
   blockedBy: string | null;
+  /** 剧本读不到、先留着没处理；老版本 agentd 没有这个字段 */
+  held?: boolean;
 }
 
 /** Claude 订阅的一个用量窗口 */
@@ -554,6 +564,8 @@ export interface Todo {
   remindAt?: string | null;
   /** 已经提醒过的时间；改了提醒时间会清空，到点再提醒一次 */
   remindedAt?: string | null;
+  /** 属于哪个 Meegle 需求：记下时就定，之后说明怎么改写都不丢；认不出来为 null，老版本 agentd 没有 */
+  storyId?: string | null;
   /** 做完后可以回对方一句的会话 */
   replyTarget: ReplyTarget | null;
   /** 最近一次「让它去做」的执行任务 */
@@ -632,6 +644,11 @@ export interface MeegleItem {
   start?: string | null;
   /** 补充：缺陷的关联需求；漏排期的服务端排期；未提测的前端排期与节点状态 */
   detail: string | null;
+  /**
+   * 前端还没开始（漏排期，或排期开始日在今天之后）的需求，服务端已经贴在 Meegle 上的技术文档；
+   * 没贴、没配 meegle.techDocField、已经开始的都没有这个字段
+   */
+  techDocs?: MeegleDoc[];
   /** 缺陷的关联需求（只有缺陷有，可能没填）；老版本 agentd 没有 */
   story?: { id: string; name: string } | null;
   /**
@@ -644,7 +661,20 @@ export interface MeegleItem {
   /** 缺陷所属系统对应的主仓目录名（config.yaml 的 meegle.systemRepos）；没配或认不出系统为 null，老版本 agentd 没有 */
   repo?: string | null;
   /** 「开始开发」派出的最近一个任务（出计划的或确认后开发的）；没派过为 null，老版本 agentd 没有 */
-  work?: { taskId: string; status: TaskStatus } | null;
+  work?: MeegleWork | null;
+}
+
+/** label 是链接前面写的说明（「服务端技术方案」），没写为 null */
+export interface MeegleDoc {
+  label: string | null;
+  url: string;
+}
+
+/** shelved：计划被你忽略了、没有开工；任务本身记为 done，但不能当成需求做完了 */
+export interface MeegleWork {
+  taskId: string;
+  status: TaskStatus;
+  shelved?: boolean;
 }
 
 export type StreamMessage =
@@ -712,6 +742,12 @@ export const MODEL_OPTIONS: { id: string; label: string }[] = [
 ];
 
 /** agentd 重启时还没回填的对外动作，流水文案里带这个标记（客户端据此把它和普通失败区分开）；须与 ledger.recoverInterrupted 的文案一致 */
+export const IGNORED_MARK = "已忽略：";
+
+/** 任务是因为你忽略了它的卡片而收尾的，不是做完的（再跑一轮后摘要会改写，就不算了） */
+export const isShelved = (t: Pick<Task, "status" | "summary">): boolean =>
+  t.status === "done" && !!t.summary?.startsWith(IGNORED_MARK);
+
 export const UNKNOWN_RESULT_MARK = "结果未知：agentd 中断";
 
 /** 聊天框上传到 agentd 的附件：存在本机 ~/.personal-agent/attachments 下，path 是绝对路径 */
@@ -721,7 +757,6 @@ export interface Attachment {
   size: number;
 }
 
-/** 对话输入框里能用 `/名字` 调起的 skill 或自定义命令（GET /api/skills?task=） */
 /** 本机 claude 存过、还没挂在任务上的会话（GET /api/claude-sessions），可以导入成任务接着聊 */
 export interface ClaudeSession {
   id: string;
@@ -734,10 +769,14 @@ export interface ClaudeSession {
   updatedAt: string;
 }
 
+/** 对话输入框里能用 `/名字` 调起的 skill 或命令（GET /api/skills?task=） */
 export interface SkillEntry {
   /** 调起时打的名字（不带斜杠）；插件里的带「插件名:」前缀 */
   name: string;
   description: string;
-  /** builtin：输入框自己处理的命令（如 /resume），客户端自己加，agentd 不返回 */
-  source: "user" | "project" | "plugin" | "builtin";
+  /**
+   * claude：claude 自带的命令和 skill（/goal、/compact 等），以及账号同步下来的；
+   * builtin：输入框自己处理的命令（如 /resume），客户端自己加，agentd 不返回
+   */
+  source: "user" | "project" | "plugin" | "claude" | "builtin";
 }

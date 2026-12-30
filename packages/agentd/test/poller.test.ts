@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { beforeEach, describe, expect, test } from 'vitest'
@@ -515,4 +515,85 @@ test('决定卡片上点「发送」问了频道线程里的人：对方不 @ �
   await pl.tick()
   expect(enqueued.map((x) => x.id)).toEqual([t.id, t.id])
   expect(enqueued[1].resumePrompt).toContain('我也改一下')
+})
+
+describe('剧本读不到时不丢消息', () => {
+  const file = () => join(p.root, 'playbooks', 'qa.yaml')
+  const good = 'id: qa\ntrigger:\n  source: slack\nprompt: "{{text}}|{{thread}}"\n'
+  const once = () => {
+    let sent = false
+    return async () => (sent ? [] : ((sent = true), [msg]))
+  }
+
+  test('软链断了：消息留在收件箱并报错，剧本恢复后自动处理', async () => {
+    await rm(file())
+    await symlink('/nonexistent/qa.yaml', file())
+    const { pl } = poller({ poll: once() })
+    await pl.tick()
+    await pl.flushDue()
+    expect(enqueued).toEqual([])
+    expect(pl.inbox()).toMatchObject([{ key: 'slack:D1', count: 1, held: true }])
+    expect(pl.status()).toMatchObject({ status: 'error' })
+    expect(pl.status().detail).toContain('qa.yaml')
+    expect(pl.status().detail).toContain('1 个会话的消息先留着')
+    await rm(file())
+    await writeFile(file(), good)
+    expect(await pl.flushDue()).toBe(1)
+    expect(enqueued).toHaveLength(1)
+    expect(pl.inbox()).toEqual([])
+    expect(pl.status()).toEqual({ status: 'ok', detail: 'acme' })
+  })
+
+  test('剧本文件没了、agentd 又重启过：留着的消息还在', async () => {
+    await rm(file())
+    await poller({ poll: once() }).pl.tick()
+    await writeFile(file(), good)
+    const { pl } = poller({ poll: async () => [] })
+    expect(pl.inbox()).toMatchObject([{ key: 'slack:D1', held: true }])
+    await pl.tick()
+    await pl.flushDue()
+    expect(enqueued).toHaveLength(1)
+    // 处理完就不再留底，再重启也不会重复
+    const again = poller({ poll: async () => [] }).pl
+    expect(again.inbox()).toEqual([])
+  })
+
+  test('留着期间我自己回过的不再处理；别人回过的带给它看', async () => {
+    await rm(file())
+    const at = { ...msg, channel: 'C1', isDm: false, ts: '10.1', threadTs: '9.1' }
+    let later = { userId: 'U1', text: '我回了', ts: '11.1' }
+    const { pl } = poller({ poll: async () => [], extra: { replies: async () => [{ userId: 'U2', text: '开头', ts: '9.1' }, { userId: 'U2', text: '问题', ts: at.ts }, later] } })
+    await pl.tick()
+    await pl.ingest([at])
+    expect(pl.inbox()).toHaveLength(1)
+    await writeFile(file(), good)
+    expect(await pl.flushDue()).toBe(0)
+    expect(pl.inbox()).toEqual([])
+
+    await rm(file())
+    later = { userId: 'U3', text: '我来答', ts: '21.1' }
+    await pl.ingest([{ ...at, ts: '20.1', text: '又问' }])
+    await writeFile(file(), good)
+    expect(await pl.flushDue()).toBe(1)
+    expect(enqueued[0].prompt).toBe('又问|<@U2>: 开头\n<@U2>: 问题\n<@U3>: 我来答')
+  })
+
+  test('剧本没问题、只是不管这类消息：照旧不处理，也不报错', async () => {
+    await writeFile(file(), 'id: qa\ntrigger:\n  source: slack\n  dm: false\nprompt: x\n')
+    const { pl } = poller({ poll: once() })
+    await pl.tick()
+    expect(pl.inbox()).toEqual([])
+    expect(pl.status().status).toBe('ok')
+  })
+
+  test('处理时出错：消息放回去，下次再试', async () => {
+    const { pl } = poller({ poll: once() })
+    const create = ledger.createTask.bind(ledger)
+    ledger.createTask = () => { throw new Error('boom') }
+    await pl.tick()
+    expect(pl.inbox()).toHaveLength(1)
+    ledger.createTask = create
+    expect(await pl.flushDue()).toBe(1)
+    expect(enqueued).toHaveLength(1)
+  })
 })

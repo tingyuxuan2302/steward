@@ -389,20 +389,20 @@ test("POST /api/tasks binds a Slack message link as the reply target", async () 
   });
 });
 
-test("POST /api/state toggles pause and kicks on resume", async () => {
+test("POST /api/state 暂停、恢复时都走一遍队列（暂停时用来标出排队原因）", async () => {
   const r1 = await fetch(`${base}/api/state`, {
     method: "POST",
     headers: auth,
     body: JSON.stringify({ paused: true }),
   });
   expect((await r1.json()).paused).toBe(true);
-  expect(kicks).toBe(0);
+  expect(kicks).toBe(1);
   await fetch(`${base}/api/state`, {
     method: "POST",
     headers: auth,
     body: JSON.stringify({ paused: false }),
   });
-  expect(kicks).toBe(1);
+  expect(kicks).toBe(2);
   expect(
     (
       await fetch(`${base}/api/state`, {
@@ -500,21 +500,80 @@ test("task detail carries no transcript, only its total; 404s unknown", async ()
   ).toBe(404);
 });
 
-test("transcript is paged through its own endpoint, limit capped at 500", async () => {
+test("transcript is paged through its own endpoint, limit capped at 5000", async () => {
   const t = ledger.createTask({ source: "adhoc", prompt: "x", cwd: "/" });
-  for (let i = 0; i < 620; i++) ledger.appendTranscript(t.id, { i });
+  for (let i = 0; i < 5120; i++) ledger.appendTranscript(t.id, { i });
   const p1 = await (
-    await fetch(`${base}/api/tasks/${t.id}/transcript?offset=100&limit=900`, {
+    await fetch(`${base}/api/tasks/${t.id}/transcript?offset=100&limit=9000`, {
       headers: auth,
     })
   ).json();
-  expect(p1.total).toBe(620);
-  expect(p1.entries).toHaveLength(500);
+  expect(p1.total).toBe(5120);
+  expect(p1.entries).toHaveLength(5000);
   expect(p1.entries[0].seq).toBe(100);
   expect(
     (await fetch(`${base}/api/tasks/missing/transcript`, { headers: auth }))
       .status,
   ).toBe(404);
+});
+
+test("transcript drops image data and unused tool results, keeps text and diffs", async () => {
+  const t = ledger.createTask({ source: "adhoc", prompt: "x", cwd: "/" });
+  const image = { type: "image", source: { type: "base64", data: "A".repeat(5000) } };
+  const patch = [{ lines: ["-old", "+new"] }];
+  const messages = [
+    {
+      type: "user",
+      message: { content: [{ type: "tool_result", tool_use_id: "a", content: [{ type: "text", text: "截图好了" }, image] }] },
+      toolUseResult: [image],
+    },
+    {
+      type: "user",
+      message: { content: [{ type: "tool_result", tool_use_id: "b", content: "updated" }] },
+      toolUseResult: { filePath: "/a.ts", structuredPatch: patch, originalFile: "B".repeat(5000) },
+    },
+    {
+      type: "user",
+      message: { content: [{ type: "tool_result", tool_use_id: "c", content: "ok" }] },
+      toolUseResult: { type: "create", filePath: "/b.ts", content: "new file", structuredPatch: [] },
+    },
+    {
+      type: "user",
+      message: { content: [{ type: "tool_result", tool_use_id: "d", content: "ok" }] },
+      toolUseResult: { stdout: "ok", bashEditDiff: { files: [{ filePath: "/c.ts", hunks: patch }] } },
+    },
+    { type: "user", message: { content: [image, { type: "text", text: "看图" }] } },
+    {
+      type: "assistant",
+      uuid: "u",
+      cwd: "/",
+      timestamp: "2026-12-24T00:00:00.000Z",
+      message: { usage: { input_tokens: 1 }, content: [{ type: "thinking", thinking: "想", signature: "C".repeat(500) }] },
+    },
+  ];
+  for (const m of messages) ledger.appendTranscript(t.id, m);
+  const page = await (
+    await fetch(`${base}/api/tasks/${t.id}/transcript`, { headers: auth })
+  ).json();
+  const got = page.entries.map((e: { message: unknown }) => e.message);
+  expect(got).toEqual([
+    {
+      type: "user",
+      message: { content: [{ type: "tool_result", tool_use_id: "a", content: [{ type: "text", text: "截图好了" }, { type: "image" }] }] },
+    },
+    { ...messages[1], toolUseResult: { filePath: "/a.ts", structuredPatch: patch } },
+    messages[2],
+    { ...messages[3], toolUseResult: { bashEditDiff: { files: [{ filePath: "/c.ts", hunks: patch }] } } },
+    { type: "user", message: { content: [{ type: "image" }, { type: "text", text: "看图" }] } },
+    {
+      type: "assistant",
+      timestamp: "2026-12-24T00:00:00.000Z",
+      message: { content: [{ type: "thinking", thinking: "想" }] },
+    },
+  ]);
+  // 磁盘上的日志不动
+  const raw = await ledger.readTranscript(t.id, { offset: 0, limit: 1 });
+  expect(raw.entries[0].message).toEqual(messages[0]);
 });
 
 test("GET /api/meegle returns the polled items", async () => {
@@ -631,6 +690,22 @@ test("GET /api/tasks?q= searches prompt, result and who triggered it, newest fir
       all[0],
     ),
   ).toBe(false);
+});
+
+test("POST /api/tasks 带 model：建任务时就记下，不带为 null，不合法 400", async () => {
+  const post = (body: unknown) =>
+    fetch(`${base}/api/tasks`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify(body),
+    });
+  const t = (await (
+    await post({ prompt: "p", model: "claude-sonnet-5-6" })
+  ).json()) as Task;
+  expect(ledger.getTask(t.id)!.model).toBe("claude-sonnet-5-6");
+  const plain = (await (await post({ prompt: "p" })).json()) as Task;
+  expect(plain.model).toBeNull();
+  expect((await post({ prompt: "p", model: "a b; rm" })).status).toBe(400);
 });
 
 test("POST /api/tasks/:id/model switches the model; state carries the default", async () => {
@@ -1360,6 +1435,13 @@ test("terminal sessions: list per task or global, open a shell, close and remove
     await (await call("GET", `/api/terminals?task=${t.id}`)).json(),
   ).toEqual([]);
   expect((await fetch(`${base}/api/terminals`)).status).toBe(401);
+});
+
+test("GET /api/skills?path= only serves known worktrees", async () => {
+  const get = (p: string) =>
+    fetch(`${base}/api/skills?path=${encodeURIComponent(p)}`, { headers: auth });
+  expect((await get("/etc")).status).toBe(404);
+  expect((await get(WS.path)).status).toBe(200);
 });
 
 test("GET /api/changes only serves known worktrees and relative files", async () => {

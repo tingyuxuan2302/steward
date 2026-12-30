@@ -5,7 +5,6 @@ import {
   existsSync,
   readFileSync,
 } from "node:fs";
-import { createInterface } from "node:readline";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
@@ -18,6 +17,7 @@ import type {
   LearnedOrigin,
   OpenQuestion,
   PendingConfirm,
+  QueuedFor,
   TerminalDialog,
   WokenBy,
   ReplyTarget,
@@ -32,8 +32,15 @@ import type {
   TranscriptEntry,
   Workspace,
 } from "@personal-agent/protocol";
-import { storyIdOf } from "../todo-thread.js";
+import {
+  namedStoryIn,
+  storyIdOf,
+  storyOfNewTodo,
+  todoText,
+} from "../todo-thread.js";
 import { withUndelivered } from "../notes.js";
+import { readLines } from "../lines.js";
+import { findToolResults, type ToolResult } from "../tool-result.js";
 import type { Paths } from "../paths.js";
 import { INDEXES, MIGRATIONS, SCHEMA } from "./schema.js";
 
@@ -94,6 +101,7 @@ type TaskPatch = Partial<
     | "pendingConfirm"
     | "terminalDialog"
     | "waitingBackground"
+    | "queuedFor"
     | "contextTokens"
     | "reviewedAt"
     | "wokenBy"
@@ -136,6 +144,7 @@ const TASK_COLUMNS: Record<keyof TaskPatch, string> = {
   pendingConfirm: "pending_confirm",
   terminalDialog: "terminal_dialog",
   waitingBackground: "waiting_background",
+  queuedFor: "queued_for",
   contextTokens: "context_tokens",
   reviewedAt: "reviewed_at",
   wokenBy: "woken_by",
@@ -201,6 +210,7 @@ function toTask(r: Row): Task {
       ? (JSON.parse(r.terminal_dialog as string) as TerminalDialog)
       : null,
     waitingBackground: (r.waiting_background as string | null) ?? null,
+    queuedFor: (r.queued_for as QueuedFor | null) ?? null,
     contextTokens: (r.context_tokens as number | null) ?? null,
     reviewedAt: (r.reviewed_at as string | null) ?? null,
     wokenBy: r.woken_by ? (JSON.parse(r.woken_by as string) as WokenBy) : null,
@@ -314,6 +324,7 @@ function toTodo(r: Row): Todo {
     due: (r.due as string | null) ?? null,
     remindAt: (r.remind_at as string | null) ?? null,
     remindedAt: (r.reminded_at as string | null) ?? null,
+    storyId: (r.story_id as string | null) ?? null,
     replyTarget: r.reply_target
       ? (JSON.parse(r.reply_target as string) as ReplyTarget)
       : null,
@@ -411,10 +422,29 @@ export class Ledger {
     db.exec(
       "UPDATE tasks SET waiting_background = NULL WHERE waiting_background IS NOT NULL",
     );
+    // 排队原因是上次运行时的，重新入队后再判定
+    db.exec(
+      "UPDATE tasks SET queued_for = NULL WHERE queued_for IS NOT NULL",
+    );
     db.exec(
       "UPDATE tasks SET terminal_dialog = NULL WHERE terminal_dialog IS NOT NULL",
     );
-    return new Ledger(db, p);
+    const ledger = new Ledger(db, p);
+    ledger.fillTodoStories();
+    return ledger;
+  }
+
+  /** 存需求号之前记下的待办：能认出来的补上 */
+  private fillTodoStories(): void {
+    const st = this.db.prepare("UPDATE todos SET story_id = ? WHERE id = ?");
+    for (const x of this.listTodos({ status: "open" })) {
+      if (x.storyId) continue;
+      const id = storyOfNewTodo(
+        x.taskId ? this.getTask(x.taskId) : null,
+        todoText(x),
+      );
+      if (id) st.run(id, x.id);
+    }
   }
 
   close(): void {
@@ -479,6 +509,8 @@ export class Ledger {
     clientId?: string | null;
     /** 需求页里另开的附属对话 */
     side?: boolean;
+    /** 指定用哪个模型跑；不给就等开跑时按剧本或默认的定 */
+    model?: string | null;
   }): Task {
     if (input.workspace && input.workspace.path !== input.cwd)
       throw new Error(
@@ -486,8 +518,8 @@ export class Ledger {
       );
     const r = this.db
       .prepare(
-        `INSERT INTO tasks (id, source, object_key, prompt, status, cwd, created_at, trigger, workspace, reply_target, client_id, side)
-         VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+        `INSERT INTO tasks (id, source, object_key, prompt, status, cwd, created_at, trigger, workspace, reply_target, client_id, side, model)
+         VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
       )
       .get(
         randomUUID(),
@@ -501,6 +533,7 @@ export class Ledger {
         input.replyTarget ? JSON.stringify(input.replyTarget) : null,
         input.clientId ?? null,
         input.side ? 1 : 0,
+        input.model ?? null,
       ) as Row;
     const task = toTask(r);
     this.reviveStory(task);
@@ -542,6 +575,9 @@ export class Ledger {
       patch.waitingBackground === undefined
     )
       patch = { ...patch, waitingBackground: null };
+    // 开跑了、了结了或重新入队：上次记的排队原因作废
+    if (before.queuedFor && patch.status && patch.queuedFor === undefined)
+      patch = { ...patch, queuedFor: null };
     // 又跑起来了：这一轮的结果你还没看过
     if (
       before.reviewedAt &&
@@ -875,8 +911,15 @@ export class Ledger {
     const undo = r.undo_state
       ? (JSON.parse(r.undo_state as string) as UndoState)
       : null;
-    if (!undo || undo.status === "done")
-      return this.updateTask(id, { reviewedAt: null }, { undo: null });
+    if (!undo || undo.status === "done") {
+      for (const todoId of undo?.todoIds ?? []) this.reopenTodo(todoId);
+      // 放回待办会把任务带成「待你跟进」，这里明确回到做完、等你确认
+      return this.updateTask(
+        id,
+        { status: "done", finishedAt: t.finishedAt, reviewedAt: null },
+        { undo: null },
+      );
+    }
     const st = this.db.prepare(
       "INSERT OR IGNORE INTO approval_waits (task_id, business, key, url, base_version, at) VALUES (?, ?, ?, ?, ?, ?)",
     );
@@ -1267,6 +1310,24 @@ export class Ledger {
     return counted;
   }
 
+  /** 这些动作在各自任务执行日志里的明确结果，按 toolUseId；读不了的日志当没找到 */
+  private loggedResults(actions: Action[]): Map<string, ToolResult> {
+    const byTask = new Map<string, string[]>();
+    for (const a of actions)
+      if (a.toolUseId)
+        byTask.set(a.taskId, [...(byTask.get(a.taskId) ?? []), a.toolUseId]);
+    const all = new Map<string, ToolResult>();
+    for (const [taskId, ids] of byTask) {
+      try {
+        for (const [id, r] of findToolResults(this.transcriptPath(taskId), ids))
+          all.set(id, r);
+      } catch (e) {
+        console.error(`[agentd] 读任务 ${taskId} 的执行日志失败`, e);
+      }
+    }
+    return all;
+  }
+
   /** 按行流式读取一页，不把整个文件读进内存。 */
   async readTranscript(
     taskId: string,
@@ -1276,12 +1337,13 @@ export class Ledger {
     const total = this.transcriptTotal(taskId);
     if (!existsSync(file)) return { entries: [], total: 0 };
     const entries: TranscriptEntry[] = [];
-    const rl = createInterface({
-      input: createReadStream(file, "utf8"),
-      crlfDelay: Infinity,
+    // 默认 64KB 一块，十几 MB 的日志要读两百次，主线程忙时每次都得重新排队
+    const input = createReadStream(file, {
+      encoding: "utf8",
+      highWaterMark: 4 * 1024 * 1024,
     });
     let seq = 0;
-    for await (const line of rl) {
+    for await (const line of readLines(input)) {
       if (!line) continue;
       if (seq >= opts.offset + opts.limit) break;
       if (seq >= opts.offset) {
@@ -1290,7 +1352,6 @@ export class Ledger {
       }
       seq++;
     }
-    rl.close();
     return { entries, total: Math.max(total, seq) };
   }
 
@@ -1562,8 +1623,8 @@ export class Ledger {
   ): Todo {
     const r = this.db
       .prepare(
-        `INSERT INTO todos (id, task_id, title, detail, link, due, reply_target, remind_at, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?) RETURNING *`,
+        `INSERT INTO todos (id, task_id, title, detail, link, due, reply_target, remind_at, story_id, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?) RETURNING *`,
       )
       .get(
         randomUUID(),
@@ -1574,6 +1635,7 @@ export class Ledger {
         d.due,
         d.replyTarget ? JSON.stringify(d.replyTarget) : null,
         d.remindAt ?? null,
+        storyOfNewTodo(d.taskId ? this.getTask(d.taskId) : null, todoText(d)),
         now(),
       ) as Row;
     const todo = this.getTodo(r.id as string)!;
@@ -1599,16 +1661,60 @@ export class Ledger {
     /** 谁改写的：正是在做这条待办的执行任务时，同样算交还给你 */
     by?: string | null,
   ): Todo | null {
+    const old = this.getTodo(id);
+    if (!old) return null;
     const r = this.db
+      // 手动记的待办没挂任务，只靠正文里的需求链接认出是哪件事；改写常把链接丢掉，所以谁改写就归到谁名下，不然会再冒出一条「跟进」
       // 它在原会话里、或在执行这条待办的任务里又改写了它：这件事还得你来，不再算交给它接着做
       .prepare(
-        "UPDATE todos SET title = ?, detail = ?, due = COALESCE(?, due), work_task_id = CASE WHEN work_task_id = task_id OR work_task_id = ? THEN NULL ELSE work_task_id END WHERE id = ? AND status = 'open' RETURNING *",
+        "UPDATE todos SET title = ?, detail = ?, due = COALESCE(?, due), task_id = COALESCE(task_id, ?), story_id = ?, rewritten_by = ?, rewritten_at = ?, work_task_id = CASE WHEN work_task_id = task_id OR work_task_id = ? THEN NULL ELSE work_task_id END WHERE id = ? AND status = 'open' RETURNING *",
       )
-      .get(d.title, d.detail, d.due ?? null, by ?? null, id) as Row | undefined;
+      .get(
+        d.title,
+        d.detail,
+        d.due ?? null,
+        by ?? null,
+        this.storyAfterRewrite(old, d, by),
+        by ?? null,
+        now(),
+        by ?? null,
+        id,
+      ) as Row | undefined;
     if (!r) return null;
     const todo = this.getTodo(id)!;
     this.emit({ type: "todo", todo });
     return todo;
+  }
+
+  /**
+   * 改写后属于哪个需求：说明会被整段换掉，链接常跟着没了，所以原来认定的留着。
+   * 只有留下它、改写它的都不是需求对话（一段私信里换了话题），新内容又点名了别的需求，才跟着换
+   */
+  private storyAfterRewrite(
+    old: Todo,
+    d: Pick<Todo, "title" | "detail">,
+    by?: string | null,
+  ): string | null {
+    const storyOf = (id: string | null | undefined) => {
+      const t = id ? this.getTask(id) : null;
+      return t ? storyIdOf(t) : null;
+    };
+    const kept = old.storyId ?? namedStoryIn(todoText(old));
+    const named = namedStoryIn(todoText({ ...d, link: old.link }));
+    const writer = storyOf(by);
+    return (
+      storyOf(old.taskId) ??
+      (writer ? (kept ?? writer) : (named ?? kept))
+    );
+  }
+
+  /** 这个任务从 since 起改写过待办没有（改写的可能是别的对话留下的） */
+  rewroteTodoSince(taskId: string, since: string): boolean {
+    return !!this.db
+      .prepare(
+        "SELECT 1 FROM todos WHERE rewritten_by = ? AND rewritten_at >= ? LIMIT 1",
+      )
+      .get(taskId, since);
   }
 
   /** 记下这条待办交给了哪个执行任务 */
@@ -1835,7 +1941,11 @@ export class Ledger {
         .prepare("SELECT * FROM actions WHERE status = 'pending'")
         .all() as Row[]
     ).map(toAction);
+    // 还是「已发起」的不一定是被重启打断的：被权限拒绝的调用没有回调，结果只在执行日志里，先去那里找
+    const results = this.loggedResults(pending);
     for (const a of pending) {
+      const logged = a.toolUseId ? results.get(a.toolUseId) : undefined;
+      if (logged && this.finishAction(a.toolUseId!, logged)) continue;
       this.db
         .prepare("UPDATE actions SET status = 'unknown' WHERE id = ?")
         .run(a.id);

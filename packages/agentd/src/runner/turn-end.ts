@@ -3,7 +3,8 @@
 import type { Decision, Task } from "@personal-agent/protocol";
 import type { Ledger } from "../ledger/ledger.js";
 import type { PendingBackground } from "./background.js";
-import { relatedOpenTodos } from "../todo-thread.js";
+import { isMeegleScheduleKey } from "../meegle/schedule.js";
+import { openTodosAbout } from "../todo-thread.js";
 
 const now = () => new Date().toISOString();
 
@@ -30,6 +31,11 @@ function repliedThisTurn(ledger: Ledger, taskId: string): Decision | null {
       .sort((a, b) => (b.answeredAt ?? "").localeCompare(a.answeredAt ?? ""))[0] ??
     null
   );
+}
+
+/** 做完不用你过目的任务：Slack 消息、「AI 排期」（结果已写进 Meegle，没排上的仍留在漏排期列表里） */
+function skipsReview(t: Task | null | undefined): boolean {
+  return t?.source === "slack" || isMeegleScheduleKey(t?.objectKey);
 }
 
 export function endTurn(
@@ -93,8 +99,8 @@ export function endTurn(
         : firstLine(result) || "已完成",
     result: result || null,
     finishedAt: now(),
-    // 做完先进「待你处理」，你看过点确认才算「已完成」；Slack 消息处理完不用你过目，直接算看过
-    reviewedAt: ledger.getTask(taskId)?.source === "slack" ? now() : null,
+    // 做完先进「待你处理」，你看过点确认才算「已完成」；Slack 消息、「AI 排期」处理完不用你过目，直接算看过
+    reviewedAt: skipsReview(ledger.getTask(taskId)) ? now() : null,
     ...extra,
   });
 }
@@ -103,7 +109,7 @@ export function endTurn(
  * 这个任务留给你、还没勾掉的待办。你回原对话让它接着干的那些（执行任务就是它自己）不算：
  * 这一轮做完它们进「待你处理」，由你确认后勾掉；这一轮里又被它改写的重新算回你的。
  */
-function ownOpenTodos(ledger: Ledger, taskId: string) {
+export function ownOpenTodos(ledger: Ledger, taskId: string) {
   return ledger
     .listTodos({ status: "open" })
     .filter((t) => t.taskId === taskId && t.work?.taskId !== taskId);
@@ -132,7 +138,7 @@ export function followUpSection(result: string): string | null {
 /**
  * 兜底：agent 在最终回复里列了「还需要你做」却没调 add_todo / request_decision，
  * 任务会落进「已完成」，你得到处翻才找得到。这里自动记一条待办，任务随之记为「待你跟进」。
- * 这个任务已有没勾掉的待办（agent 自己记过）就不重复记；
+ * 这个任务已有没勾掉的待办（agent 自己记过）、或这一轮改写过待办，就不重复记；
  * 同一件事（派活链 / 会话 / 同一个 Meegle 需求）已有未完成待办，就把最新那条的说明改写成这次的后续，不另起一条。
  */
 function addFollowUpTodo(ledger: Ledger, taskId: string, result: string): void {
@@ -140,7 +146,11 @@ function addFollowUpTodo(ledger: Ledger, taskId: string, result: string): void {
   if (!section) return;
   if (ownOpenTodos(ledger, taskId).length) return;
   const task = ledger.getTask(taskId);
-  const latest = task ? relatedOpenTodos(ledger, task).at(-1) : undefined;
+  // 这一轮它已经把后续写进别的对话留下的那条了：再兜底会拿整节回复盖掉另一条待办
+  if (task?.startedAt && ledger.rewroteTodoSince(taskId, task.startedAt)) return;
+  const about = task ? openTodosAbout(ledger, task, section) : [];
+  // 先认自己记的那条（正交给这一轮在做，所以上面没算进来）；别的任务记的可能是另一件要做的事，不拿来覆盖
+  const latest = about.filter((x) => x.taskId === taskId).at(-1) ?? about.at(-1);
   if (latest) {
     ledger.rewriteTodo(latest.id, { title: latest.title, detail: section }, taskId);
     return;

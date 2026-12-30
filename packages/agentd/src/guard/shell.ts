@@ -11,6 +11,8 @@ export interface Tok {
 export interface Seg {
   raw: string
   tokens: Tok[]
+  /** 和上一条命令之间的分隔符（&&、||、|、; 等，&& 后换行算 &&），第一条为空 */
+  op: string
 }
 
 const SEP_CHARS = new Set([';', '\n', '|', '&', '(', ')'])
@@ -21,6 +23,7 @@ export function lex(input: string): Seg[] {
   const segs: Seg[] = []
   let tokens: Tok[] = []
   let segStart = 0
+  let op = ''
   let value = ''
   let dynamic = false
   let inToken = false
@@ -34,7 +37,10 @@ export function lex(input: string): Seg[] {
   const endSeg = (end: number) => {
     endToken()
     const raw = cmd.slice(segStart, end).trim()
-    if (tokens.length) segs.push({ raw, tokens })
+    if (tokens.length) {
+      segs.push({ raw, tokens, op: op.replace(/^(&&|\|\|?)\n+$/, '$1') })
+      op = ''
+    }
     tokens = []
   }
 
@@ -112,6 +118,7 @@ export function lex(input: string): Seg[] {
     }
     if (SEP_CHARS.has(ch)) {
       endSeg(i)
+      op += ch
       segStart = i + 1
       continue
     }

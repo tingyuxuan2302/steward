@@ -2,6 +2,7 @@ import { Text, View, computed, signal } from "nsh";
 import { Input, Select, type SelectItem } from "nsh/base";
 import type { WorkspaceRequest, Worktree } from "../../../protocol/src/index";
 import { getApi } from "../boot";
+import { Spinner } from "./Spinner";
 import { meegleItems } from "../store";
 import { Icon } from "./Icon";
 
@@ -275,6 +276,8 @@ export function WorktreePicker(props: {
   /** 开发确认必须有 worktree：不给「不指定」 */
   allowNone?: boolean;
   disabled?: boolean;
+  /** 正在换过去：箭头换成转圈 */
+  loading?: boolean;
   onSubmit?: () => void;
   /** null：不显示标签 */
   label?: string | null;
@@ -327,7 +330,9 @@ export function WorktreePicker(props: {
             >
               {chosenLabel()}
             </Text>
-            <Icon name="chevrons-up-down" size={11} strokeWidth={2.5} />
+            <If when={props.loading} else={<Icon name="chevrons-up-down" size={11} strokeWidth={2.5} />}>
+              <Spinner class="h-3 w-3 border-2 border-foreground/20 border-t-foreground" />
+            </If>
           </View>
         }
         popupClass="w-96 max-h-96 rounded-lg border border-border bg-popover p-1 shadow-lg"

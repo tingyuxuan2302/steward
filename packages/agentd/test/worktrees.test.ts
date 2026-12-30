@@ -451,6 +451,44 @@ test("a new worktree is created by agentd on confirm, and the agent is only told
   expect(enqueued[0].prompt).toContain("不要新开 worktree");
 });
 
+test("while the worktree is being created the card takes no other answer; a failure unlocks it", async () => {
+  addOrigin();
+  const t = slackTask();
+  ledger.updateTask(t.id, { status: "waiting_decision" });
+  await proposeDev(ctx(t), {
+    newWorktree: { repo: "fe-app", branch: "feat/m-9999999-new" },
+    question: "q",
+    context: "c",
+    plan: "p",
+    notify: false,
+  });
+  const [d] = ledger.listDecisions({ status: "pending" });
+  const enqueued: Task[] = [];
+  let fail!: (e: Error) => void;
+  const gate = new Promise<string>((_, reject) => (fail = reject));
+  const deps = {
+    ledger,
+    queue: { enqueue: (x: Task) => enqueued.push(x) },
+    slack: null,
+    repos: [repo],
+  };
+  const first = answerDecision(d.id, { action: "develop", text: "p" }, {
+    ...deps,
+    git: () => gate,
+  });
+  for (const action of ["develop", "instruct", "dismiss"] as const)
+    await expect(
+      answerDecision(d.id, { action, text: "p" }, deps),
+    ).rejects.toThrow("正在处理");
+  expect(enqueued).toHaveLength(0);
+  expect(ledger.getDecision(d.id)!.status).toBe("pending");
+
+  fail(new Error("git 挂了"));
+  await expect(first).rejects.toThrow();
+  await answerDecision(d.id, { action: "develop", text: "p" }, deps);
+  expect(enqueued).toHaveLength(1);
+});
+
 test("on confirm you can move the work to another worktree; the proposed one is left alone", async () => {
   addOrigin();
   const t = slackTask();

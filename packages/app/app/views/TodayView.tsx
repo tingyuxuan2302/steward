@@ -1,5 +1,5 @@
 import type { JSX } from "nsh";
-import { Scroll, Text, View, cleanup, computed, openUrl, signal } from "nsh";
+import { Scroll, Text, View, cleanup, computed, openUrl, signal, untracked } from "nsh";
 import { Button, Input, TextView, Tooltip } from "nsh/base";
 import type {
   ActivityItem,
@@ -13,10 +13,13 @@ import type {
   Todo,
 } from "../../../protocol/src/index";
 import { getApi } from "../boot";
+import { ActionButton } from "./ActionButton";
 import {
   STATUS_TEXT,
   conversationOf,
   promptTitle,
+  waitingBackground,
+  queuedText,
   toolLabel,
   workspaceLabel,
   eventPhase,
@@ -34,7 +37,6 @@ import {
   activeEvents,
   calendarEvents,
   mergeActivity,
-  decisions,
   followingDecisions,
   dropTodo,
   laterTodos,
@@ -54,17 +56,22 @@ import {
   waitedTooLong,
   waitingSince,
   slackInbox,
+  runningChats,
   slackWorking,
   reviewTasks,
+  isAskedByCard,
+  openDecisions,
+  isOrphanTodo,
   storyTitle,
   storyTasks,
+  taskMrUrl,
 } from "../store";
 import { createAttachments, withAttachments } from "../attachments";
 import { AttachmentList, DropZone } from "./AttachmentBar";
 import { DecisionCard } from "./DecisionCard";
 import { RemindPicker } from "./RemindPicker";
 import { MeegleGroupHeader, MeegleRow, STORY_GROUPS } from "./MeegleView";
-import { Section, Spinner, Tick, WhoCell, WorkIcon } from "./Rows";
+import { BusyIcon, Section, Tick, WorkIcon } from "./Rows";
 import { Icon } from "./Icon";
 import { shownStatus } from "./WorktreeTabs";
 import {
@@ -79,10 +86,12 @@ import {
   groupTasks,
   groupTodos,
   isMeetingTodo,
+  originOfTodo,
   plainTodoTitle,
   sameMeeting,
   type TodoGroup,
 } from "../todoGroups";
+import { askFinish, canFinish, finishThings } from "../finishThing";
 import {
   groupThings,
   workerOf,
@@ -90,6 +99,9 @@ import {
   itemId as itemKey,
   itemInProgress,
   needsYou,
+  othersRunning,
+  runningPart,
+  runningTaskIds,
   todoToDo,
   todosAllDone,
   type Thing,
@@ -97,24 +109,35 @@ import {
 } from "../things";
 import { Disclosure, ListCard } from "./Chrome";
 
-const SOURCE_LABEL: Record<TaskSource, string> = {
-  slack: "Slack",
-  adhoc: "手动派活",
-};
-const sourceLabel = (s: TaskSource | null) => (s ? SOURCE_LABEL[s] : "系统");
-/** 是谁找你：服务端给的 from（私信的人 / #频道），其次所属任务，再其次只显示来源 */
+/** 频道名没取到时是光秃秃的「#」，等于没有 */
+const named = (label: string): string | null =>
+  label && label !== "#" ? label : null;
+/** 是谁找你：服务端给的 from（私信的人 / #频道），其次任务所属的 Slack 会话；自己派的、系统的没有「谁」，返回 null */
 const whoOf = (
   taskId: string | null,
   source: TaskSource | null,
   from?: string | null,
-) => {
-  // 频道名没取到时服务端给的是光秃秃的「#」，等于没有
-  if (from && from !== "#") return from;
+): string | null => {
+  const given = named(from ?? "");
+  if (given) return given;
   const t = taskId ? tasks().get(taskId) : undefined;
-  return t
-    ? conversationOf(t).label.replace(" · 私信", "")
-    : sourceLabel(source);
+  if (t?.trigger) return named(conversationOf(t).label.replace(" · 私信", ""));
+  return (t?.source ?? source) === "slack" ? "Slack" : null;
 };
+/** 标题右边的「谁」：Slack 来的才有，其余不占位 */
+function WhoTag(props: { text: string | null }) {
+  return (
+    <If when={props.text}>
+      {(w) => (
+        <Text class="max-w-40 shrink-0 text-xs text-muted-foreground line-clamp-1">
+          {w()}
+        </Text>
+      )}
+    </If>
+  );
+}
+/** 不能展开的行空出箭头的位置，标题才和能展开的行对齐 */
+const DisclosureGap = () => <View class="w-[12px] shrink-0" />;
 /** 待办里 release MR 的上线进度，一句话 */
 const releaseLabel = (r: ReleaseWatch): { text: string; bad: boolean } => {
   const apps = r.mrs.flatMap((m) => m.apps);
@@ -151,7 +174,7 @@ const releaseDetail = (r: ReleaseWatch): string =>
     .join("；");
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/** 任务出错、中断或被取消了，可以重新跑（被拦截、结果未知那几种任务可能还在跑） */
+/** 任务出错、中断或被取消了，可以重新跑（结果未知的那种任务可能还在跑） */
 const retryable = (taskId: string | null) => {
   const s = taskId ? tasks().get(taskId)?.status : undefined;
   return s === "failed" || s === "cancelled";
@@ -163,8 +186,8 @@ function AttentionRow(props: {
   selected: boolean;
   onSelect: (v: boolean) => void;
   busy: boolean;
-  onDelete: () => void;
-  onRetry: () => void;
+  onDelete: () => Promise<void>;
+  onRetry: () => Promise<void>;
 }) {
   const id = props.a().id;
   return (
@@ -183,16 +206,16 @@ function AttentionRow(props: {
         }}
         class="flex-1 flex-row items-center gap-3 px-3 py-2.5 active:bg-muted"
       >
-        <WhoCell text={whoOf(props.a().taskId, props.a().source)} />
         <Text class="flex-1 text-sm line-clamp-1 text-destructive">
           {attentionText(props.a())}
         </Text>
+        <WhoTag text={whoOf(props.a().taskId, props.a().source)} />
         <Text class="text-xs text-muted-foreground">
           {formatTime(props.a().at)}
         </Text>
       </Button>
       <If when={retryable(props.a().taskId)}>
-        <Button
+        <ActionButton
           testID={`today-attention-retry-${id}`}
           disabled={props.busy}
           onPress={props.onRetry}
@@ -206,9 +229,9 @@ function AttentionRow(props: {
           class="mr-2 rounded-md bg-control px-2 py-0.5 active:opacity-70 disabled:opacity-40"
         >
           <Text class="text-xs text-foreground">重新运行</Text>
-        </Button>
+        </ActionButton>
       </If>
-      <Button
+      <ActionButton
         testID={`today-attention-delete-${id}`}
         disabled={props.busy}
         onPress={props.onDelete}
@@ -222,7 +245,7 @@ function AttentionRow(props: {
         class="mr-4 rounded-md bg-control px-2 py-0.5 active:opacity-70 disabled:opacity-40"
       >
         <Text class="text-xs text-foreground">删除</Text>
-      </Button>
+      </ActionButton>
     </View>
   );
 }
@@ -251,11 +274,17 @@ function TodoRow(props: {
   });
   const replying = signal(false);
   const reply = signal("弄好了，");
-  const busy = signal(false);
+  /** 正在做哪件：输入框回车发出去的，也让对应的按钮转圈 */
+  const acting = signal<"run" | "done" | "reply" | "remind" | null>(null);
+  const busy = () => acting() !== null;
   const error = signal<string | null>(null);
-  const act = async (fn: () => Promise<unknown>, after?: () => void) => {
+  const act = async (
+    what: "run" | "done" | "reply" | "remind",
+    fn: () => Promise<unknown>,
+    after?: () => void,
+  ) => {
     if (busy()) return;
-    busy.set(true);
+    acting.set(what);
     error.set(null);
     try {
       await fn();
@@ -263,11 +292,11 @@ function TodoRow(props: {
     } catch (e) {
       error.set(errText(e));
     } finally {
-      busy.set(false);
+      acting.set(null);
     }
   };
   const run = () =>
-    act(async () => {
+    act("run", async () => {
       if (files.busy()) return;
       if (!where.ready()) return;
       upsertTodo(
@@ -283,6 +312,7 @@ function TodoRow(props: {
     });
   const finish = (text: string | null) =>
     act(
+      text === null ? "done" : "reply",
       () => getApi().completeTodo(id, text),
       () => dropTodo(id),
     );
@@ -302,6 +332,11 @@ function TodoRow(props: {
     confirmDone.set(null);
     return finish(text);
   };
+  /** 行上的「确认完成」：先弹窗问；有没到点的提醒时下面那条本来就会问，不问两遍 */
+  const quickDone = async () => {
+    if (pendingRemind() || (await askFinish(plainTodoTitle(props.t().title))))
+      await done(null);
+  };
   const due = () => (props.t().due ? formatDue(props.t().due!) : null);
   // 定时提醒：到没到点以 agentd 记下的 remindedAt 为准（它推过来行就会变）
   const remind = () => {
@@ -317,7 +352,7 @@ function TodoRow(props: {
   const remindDraft = signal<string | null>(stampOf(props.t().remindAt));
   const remindChanged = () => remindDraft() !== stampOf(props.t().remindAt);
   const setRemind = (at: string | null) =>
-    act(async () =>
+    act("remind", async () =>
       upsertTodo(
         await getApi().remindTodo(id, at ? new Date(at).toISOString() : null),
       ),
@@ -335,16 +370,14 @@ function TodoRow(props: {
           class="flex-1 flex-row items-center gap-3 px-4 py-2.5 active:bg-muted"
         >
           <Disclosure open={props.open} />
-          <WhoCell
-            text={
-              props.t().source
-                ? whoOf(props.t().taskId, props.t().source, props.t().from)
-                : "手动添加"
-            }
-          />
           <Text class="flex-1 text-sm text-card-foreground line-clamp-1">
             {props.t().title}
           </Text>
+          <WhoTag
+            text={
+              whoOf(props.t().taskId, props.t().source, props.t().from)
+            }
+          />
           <If when={due()}>
             {(d) => (
               <Text
@@ -380,14 +413,14 @@ function TodoRow(props: {
           />
         </Button>
         <If when={props.quickDone}>
-          <Button
+          <ActionButton
             testID={`todo-quick-done-${id}`}
             disabled={busy()}
-            onPress={() => void done(null)}
+            onPress={() => quickDone()}
             class="mr-4 rounded-md bg-control px-2 py-0.5 active:opacity-70 disabled:opacity-40"
           >
             <Text class="text-xs text-foreground">确认完成</Text>
-          </Button>
+          </ActionButton>
         </If>
       </View>
       <If when={confirmDone() && pendingRemind()}>
@@ -399,14 +432,14 @@ function TodoRow(props: {
             <Text class="flex-1 text-xs text-foreground">
               {`这条还有 ${formatRemind(at()).text} 的提醒，标记完成会一起取消。`}
             </Text>
-            <Button
+            <ActionButton
               testID={`todo-done-confirm-yes-${id}`}
               disabled={busy()}
-              onPress={() => void done(confirmDone()!.text)}
+              onPress={() => done(confirmDone()!.text)}
               class="rounded-md bg-control px-2 py-0.5 active:opacity-70 disabled:opacity-40"
             >
               <Text class="text-xs text-foreground">仍然完成</Text>
-            </Button>
+            </ActionButton>
             <Button
               testID={`todo-done-confirm-no-${id}`}
               disabled={busy()}
@@ -496,7 +529,7 @@ function TodoRow(props: {
                   }
                 >
                   {(md) => (
-                    <MarkdownBlock text={md} testID={`todo-result-${id}`} />
+                    <MarkdownBlock text={md} testID={`todo-result-${id}`} mrUrl={taskMrUrl(w().taskId)} />
                   )}
                 </If>
               </View>
@@ -524,10 +557,11 @@ function TodoRow(props: {
                 }
                 class="flex-1 rounded-md border border-input bg-background px-3 py-1.5 text-sm text-foreground"
               />
-              <Button
+              <ActionButton
                 testID={`todo-run-${id}`}
+                loading={acting() === "run"}
                 disabled={busy() || working() || files.busy() || !where.ready()}
-                onPress={() => void run()}
+                onPress={() => run()}
                 class="rounded-md bg-primary px-3 py-1.5 active:opacity-70 disabled:opacity-40"
               >
                 <Text class="text-sm text-primary-foreground">
@@ -537,7 +571,7 @@ function TodoRow(props: {
                       ? "让它接着做"
                       : "让它去做"}
                 </Text>
-              </Button>
+              </ActionButton>
             </View>
             <AttachmentList a={files} testID={`todo-files-${id}`} />
           </DropZone>
@@ -551,35 +585,35 @@ function TodoRow(props: {
               placeholder="不提醒"
             />
             <If when={remindChanged() && remindDraft()}>
-              <Button
+              <ActionButton
                 testID={`todo-remind-save-${id}`}
                 disabled={busy()}
-                onPress={() => void setRemind(remindDraft())}
+                onPress={() => setRemind(remindDraft())}
                 class="rounded-md bg-primary px-3 py-1.5 active:opacity-70 disabled:opacity-40"
               >
                 <Text class="text-sm text-primary-foreground">保存</Text>
-              </Button>
+              </ActionButton>
             </If>
             <If when={props.t().remindAt}>
-              <Button
+              <ActionButton
                 testID={`todo-remind-clear-${id}`}
                 disabled={busy()}
-                onPress={() => void setRemind(null)}
+                onPress={() => setRemind(null)}
                 class="rounded-md px-2 py-1.5 active:bg-muted disabled:opacity-40"
               >
                 <Text class="text-sm text-muted-foreground">取消提醒</Text>
-              </Button>
+              </ActionButton>
             </If>
           </View>
           <View class="flex-row items-center gap-2">
-            <Button
+            <ActionButton
               testID={`todo-done-${id}`}
               disabled={busy()}
-              onPress={() => void done(null)}
+              onPress={() => done(null)}
               class="rounded-md bg-control px-3 py-1.5 active:opacity-70 disabled:opacity-40"
             >
               <Text class="text-sm text-foreground">标记完成</Text>
-            </Button>
+            </ActionButton>
             <If when={props.t().replyTarget && !replying()}>
               <Button
                 testID={`todo-reply-${id}`}
@@ -599,14 +633,15 @@ function TodoRow(props: {
                 onSubmit={() => void done(reply().trim() || null)}
                 class="flex-1 rounded-md border border-input bg-background px-3 py-1.5 text-sm text-foreground"
               />
-              <Button
+              <ActionButton
                 testID={`todo-reply-send-${id}`}
+                loading={acting() === "reply"}
                 disabled={busy() || !reply().trim()}
-                onPress={() => void done(reply().trim())}
+                onPress={() => done(reply().trim())}
                 class="rounded-md bg-primary px-3 py-1.5 active:opacity-70 disabled:opacity-40"
               >
                 <Text class="text-sm text-primary-foreground">发送并完成</Text>
-              </Button>
+              </ActionButton>
               <Button
                 onPress={() => replying.set(false)}
                 class="rounded-md px-2 py-1.5 active:bg-muted"
@@ -657,6 +692,7 @@ function InboxRow(props: { i: () => SlackInboxItem }) {
   const now = ticker();
   const status = () => {
     const i = props.i();
+    if (i.held) return "剧本读不到，先留着，恢复后自动处理";
     if (!i.startsAt) return "等上一条处理完";
     const left = new Date(i.startsAt).getTime() - now();
     return left > 0 ? `等对方说完，约 ${span(left)}后开始` : "马上开始";
@@ -667,9 +703,7 @@ function InboxRow(props: { i: () => SlackInboxItem }) {
       onPress={() => props.i().permalink && openUrl(props.i().permalink)}
       class="flex-row items-center gap-3 border-b border-border px-4 py-2.5 active:bg-muted"
     >
-      <WhoCell
-        text={props.i().isDm ? props.i().from : `#${props.i().channelName}`}
-      />
+      <DisclosureGap />
       <View class="flex-1 gap-0.5">
         <Text class="text-sm text-card-foreground line-clamp-1">
           {props.i().text}
@@ -684,6 +718,9 @@ function InboxRow(props: { i: () => SlackInboxItem }) {
             .join(" · ")}
         </Text>
       </View>
+      <WhoTag
+        text={named(props.i().isDm ? props.i().from : `#${props.i().channelName}`)}
+      />
       <Text
         testID={`slack-inbox-status-${props.i().key}`}
         class="text-xs text-muted-foreground"
@@ -697,13 +734,18 @@ function InboxRow(props: { i: () => SlackInboxItem }) {
   );
 }
 
+/** 已经轮到它、正在先压缩上下文：照样转圈；其余排队的是真没动，用空心圆 */
+const compacting = (t: Task) =>
+  t.status === "queued" && t.queuedFor === "compacting";
+
 /** 正在处理的 Slack 消息：排队中 / 处理中，跑了多久；点开看过程 */
 function WorkingRow(props: { t: () => Task }) {
   const now = ticker();
   const status = () => {
     const t = props.t();
-    if (t.status === "queued") return "排队中";
+    if (t.status === "queued") return queuedText(t);
     if (shownStatus(t) === "waiting_decision") return "等你决定";
+    if (waitingBackground(t)) return "等后台";
     return t.startedAt
       ? `处理中 · ${span(now() - new Date(t.startedAt).getTime())}`
       : "处理中";
@@ -714,7 +756,7 @@ function WorkingRow(props: { t: () => Task }) {
       onPress={() => go({ name: "task", id: props.t().id })}
       class="flex-row items-center gap-3 border-b border-border px-4 py-2.5 active:bg-muted"
     >
-      <WhoCell text={conversationOf(props.t()).label.replace(" · 私信", "")} />
+      <DisclosureGap />
       <View class="flex-1 gap-0.5">
         <Text class="text-sm text-card-foreground line-clamp-1">
           {slackText(props.t().prompt)}
@@ -728,6 +770,7 @@ function WorkingRow(props: { t: () => Task }) {
             .join(" · ")}
         </Text>
       </View>
+      <WhoTag text={whoOf(props.t().id, props.t().source)} />
       <Text
         testID={`slack-working-status-${props.t().id}`}
         class="text-xs text-muted-foreground"
@@ -736,7 +779,7 @@ function WorkingRow(props: { t: () => Task }) {
       </Text>
       <View class="h-5 w-5 shrink-0 items-center justify-center">
         <If
-          when={shownStatus(props.t()) === "running"}
+          when={shownStatus(props.t()) === "running" || compacting(props.t())}
           else={
             <If
               when={shownStatus(props.t()) === "waiting_decision"}
@@ -753,18 +796,70 @@ function WorkingRow(props: { t: () => Task }) {
             </If>
           }
         >
-          <Spinner />
+          <BusyIcon taskIds={() => [props.t().id]} testID={`slack-working-busy-${props.t().id}`} />
         </If>
       </View>
     </Button>
   );
 }
 
-/** 做完了等你确认的任务：点开看它做了什么，点「确认完成」才进「已完成」 */
+/** 你开的对话正在跑：做什么、在哪个分支、跑了多久；点开进对话 */
+function RunningRow(props: { t: () => Task }) {
+  const now = ticker();
+  const id = props.t().id;
+  return (
+    <Button
+      testID={`running-chat-${id}`}
+      onPress={() => go({ name: "task", id })}
+      class="flex-row items-center gap-3 border-b border-border px-4 py-2.5 active:bg-muted"
+    >
+      <DisclosureGap />
+      <View class="flex-1 gap-0.5">
+        <Text class="text-sm text-card-foreground line-clamp-1">
+          {promptTitle(props.t().prompt)}
+        </Text>
+        <If when={props.t().workspace}>
+          {(w) => (
+            <Text class="text-xs text-muted-foreground line-clamp-1">
+              {workspaceLabel(w())}
+            </Text>
+          )}
+        </If>
+      </View>
+      <WhoTag text={whoOf(id, props.t().source)} />
+      <Text class="text-xs text-muted-foreground">
+        {props.t().status === "queued"
+          ? queuedText(props.t())
+          : shownStatus(props.t()) === "waiting_decision"
+            ? "等你确认"
+          : waitingBackground(props.t())
+            ? "等后台"
+            : props.t().startedAt
+              ? `进行中 · ${span(now() - new Date(props.t().startedAt!).getTime())}`
+              : "进行中"}
+      </Text>
+      <View class="h-5 w-5 shrink-0 items-center justify-center">
+        <If
+          when={props.t().status !== "queued" || compacting(props.t())}
+          else={
+            <View
+              testID={`running-chat-queued-${id}`}
+              class="h-3.5 w-3.5 rounded-full border-[1.5px] border-muted-foreground/40"
+            />
+          }
+        >
+          <BusyIcon taskIds={() => [id]} testID={`running-chat-busy-${id}`} />
+        </If>
+      </View>
+    </Button>
+  );
+}
+
+/** 跑完了的对话：点开看它做了什么；它自己就是一件事时，在这行点「确认完成」 */
 function ReviewRow(props: {
   t: () => Task;
   busy: boolean;
-  onReview: () => void;
+  onReview?: () => Promise<void>;
 }) {
   return (
     <View class="flex-row items-center gap-3 border-b border-border pr-4">
@@ -782,7 +877,7 @@ function ReviewRow(props: {
           </Text>
           <Text class="text-xs text-muted-foreground line-clamp-1">
             {[
-              conversationOf(props.t()).label,
+              whoOf(props.t().id, props.t().source),
               props.t().workspace ? workspaceLabel(props.t().workspace!) : null,
               props.t().summary,
             ]
@@ -791,14 +886,16 @@ function ReviewRow(props: {
           </Text>
         </View>
       </Button>
-      <Button
-        testID={`review-done-${props.t().id}`}
-        disabled={props.busy}
-        onPress={props.onReview}
-        class="rounded-md bg-control px-2 py-0.5 active:opacity-70 disabled:opacity-40"
-      >
-        <Text class="text-xs text-card-foreground">确认完成</Text>
-      </Button>
+      <If when={!!props.onReview}>
+        <ActionButton
+          testID={`review-done-${props.t().id}`}
+          disabled={props.busy}
+          onPress={() => props.onReview!()}
+          class="rounded-md bg-control px-2 py-0.5 active:opacity-70 disabled:opacity-40"
+        >
+          <Text class="text-xs text-card-foreground">确认完成</Text>
+        </ActionButton>
+      </If>
     </View>
   );
 }
@@ -829,7 +926,7 @@ function TodoGroupRow(props: {
       .sort()[0] ?? null;
   const who = () => {
     const t = props.g().todos.find((x) => x.from) ?? props.g().latest;
-    return t.source ? whoOf(t.taskId, t.source, t.from) : "手动添加";
+    return whoOf(t.taskId, t.source, t.from);
   };
   const work = () =>
     props.g().todos.find(isRunning)?.work ?? props.g().latest.work;
@@ -858,7 +955,6 @@ function TodoGroupRow(props: {
         class="flex-row items-center gap-3 px-4 py-2.5 active:bg-muted"
       >
         <Disclosure open={props.open} />
-        <WhoCell text={who()} />
         <View class="flex-1 flex-row items-center gap-2">
           <Text class="shrink text-sm text-card-foreground line-clamp-1">
             {props.g().title}
@@ -867,6 +963,7 @@ function TodoGroupRow(props: {
             {`下一步：${plainTodoTitle(props.g().latest.title)}`}
           </Text>
         </View>
+        <WhoTag text={who()} />
         <If when={groupRemind()}>
           {(at) => (
             <Text
@@ -902,10 +999,10 @@ function TodoGroupRow(props: {
               <Disclosure open={showOld()} />
               <Text class="text-xs text-muted-foreground">{`更早的 ${older().length} 条`}</Text>
             </Button>
-            <Button
+            <ActionButton
               testID={`todo-group-clear-${key}`}
               disabled={clearing()}
-              onPress={() => void clearOld()}
+              onPress={() => clearOld()}
               tooltip={
                 <Tooltip class="rounded-md border border-border bg-popover px-2 py-1 shadow-md">
                   <Text class="text-xs text-popover-foreground">
@@ -916,7 +1013,7 @@ function TodoGroupRow(props: {
               class="rounded-md bg-control px-2 py-0.5 active:opacity-70 disabled:opacity-40"
             >
               <Text class="text-xs text-foreground">只留最新一条</Text>
-            </Button>
+            </ActionButton>
             <If when={error()}>
               {(e) => (
                 <Text class="text-xs text-destructive line-clamp-1">{`标记失败：${e()}`}</Text>
@@ -968,11 +1065,11 @@ function OlderTodoRow(props: { t: () => Todo }) {
   );
 }
 
-/** 等待卡片副标题：是被谁的哪条消息叫醒后停下来等的，就显示那条消息；否则显示会话和任务标题 */
+/** 等待卡片副标题：是被谁的哪条消息叫醒后停下来等的，就显示那条消息；否则显示是谁找你（有的话）和任务标题 */
 const waitingSubtitle = (t: Task): string =>
   t.wokenBy
     ? `${t.wokenBy.from} ${formatTime(t.wokenBy.at)} 发来：${t.wokenBy.text}`
-    : [conversationOf(t).label, promptTitle(t.prompt)]
+    : [whoOf(t.id, t.source), promptTitle(t.prompt)]
         .filter(Boolean)
         .join(" · ");
 
@@ -983,11 +1080,18 @@ interface RowCtx {
   toggleDecision: (id: string) => void;
   /** 确认完成：从「待你处理」挪进「已完成」 */
   reviewing: () => boolean;
-  review: (ids: string[]) => void;
+  finish: (things: Thing[]) => Promise<void>;
+  /** 这件事「确认完成」没成的原因，写在它那一行下面 */
+  finishError: (key: string) => string | null;
 }
 
 /** 事项里的一项，用原来那种行展示（操作都在）；种类在挂载时定，内容跟着 accessor 走 */
-function ItemRow(props: { i: () => ThingItem; ctx: RowCtx }) {
+function ItemRow(props: {
+  i: () => ThingItem;
+  ctx: RowCtx;
+  /** 这一行就代表整件事：确认完成放在这行上；展开在事项里的不放，由事项行统一确认 */
+  whole?: () => Thing;
+}) {
   const c = props.ctx;
   const as = <K extends ThingItem["kind"]>(_k: K) =>
     props.i() as Extract<ThingItem, { kind: K }>;
@@ -1019,11 +1123,15 @@ function ItemRow(props: { i: () => ThingItem; ctx: RowCtx }) {
         <ReviewRow
           t={() => as("review").t}
           busy={c.reviewing()}
-          onReview={() => c.review([as("review").t.id])}
+          onReview={
+            props.whole ? () => c.finish([props.whole!()]) : undefined
+          }
         />
       );
     case "working":
       return <WorkingRow t={() => as("working").t} />;
+    case "running":
+      return <RunningRow t={() => as("running").t} />;
     case "waiting":
       return <WaitingRow g={() => as("waiting").ts} />;
     case "inbox":
@@ -1070,9 +1178,11 @@ export const askOf = (i: ThingItem): string => {
         ? `它在做：${plainTodoTitle((i.g.todos.filter(isRunning).at(-1) ?? i.g.latest).title)}`
         : `要你动手：${plainTodoTitle((todoToDo(i.g) ?? i.g.latest).title)}`;
     case "following":
-      return "它在按你的指示继续";
+      return `它在做：${i.d.question}`;
     case "working":
       return "它在处理";
+    case "running":
+      return `它在做：${promptTitle(i.t.prompt)}`;
     case "waiting":
       return `等 ${i.ts[i.ts.length - 1].waitingFor ?? "别人回复"}`;
     case "inbox":
@@ -1098,7 +1208,7 @@ const itemTitle = (i: ThingItem): string => {
   }
 };
 
-const itemWho = (i: ThingItem): string => {
+const itemWho = (i: ThingItem): string | null => {
   switch (i.kind) {
     case "decision":
       return whoOf(i.d.taskId, i.d.source, i.d.from);
@@ -1106,10 +1216,10 @@ const itemWho = (i: ThingItem): string => {
       return whoOf(workerOf(i.d), i.d.source, i.d.from);
     case "todo": {
       const t = i.g.todos.find((x) => x.from) ?? i.g.latest;
-      return t.source ? whoOf(t.taskId, t.source, t.from) : "手动添加";
+      return whoOf(t.taskId, t.source, t.from);
     }
     case "inbox":
-      return i.i.isDm ? i.i.from : `#${i.i.channelName}`;
+      return named(i.i.isDm ? i.i.from : `#${i.i.channelName}`);
     case "waiting":
       return whoOf(i.ts[0].id, i.ts[0].source);
     default:
@@ -1132,9 +1242,15 @@ export const thingTitle = (t: Thing): string => {
   return itemTitle(todo ?? t.items[0]);
 };
 
-/** 事项的形状：项数或打头那一项变了就整行重挂（行里按挂载时的种类渲染） */
-const thingShape = (t: Thing) =>
-  `${t.key}|${t.items.map(itemKey).join(",")}`;
+/**
+ * 事项行的身份。需求行认需求号：里面多一项少一项只增减那一项，不重挂整行，展开着的卡片才不会收起来。
+ * 不属于需求的，单项（按挂载时的种类渲染）和多项是两种行，换了就重挂
+ */
+const thingRowKey = (t: Thing) => {
+  const story = thingStory(t);
+  if (story) return `story:${story}`;
+  return `${t.items.length > 1 ? "group" : "one"}:${t.key}`;
+};
 
 const waitedTooLongThing = (t: Thing) =>
   t.items.some((i) => i.kind === "waiting" && i.ts.some(waitedTooLong));
@@ -1152,11 +1268,19 @@ const othersSummary = (list: Thing[]): string => {
 };
 
 /**
- * 一件事：需求恒是一行（需求名 · 最急的那一句 · 截止 · 去需求），点开逐项列出，原来的操作都在；
+ * 一件事：需求恒是一行（需求名 · 最急的那一句 · 截止 · 去任务），点开逐项列出，原来的操作都在；
  * 不属于需求的，只有一项就直接是那一项的行，好几项才收成一行
  */
 function ThingRow(props: { t: () => Thing; ctx: RowCtx }) {
-  const open = signal(false);
+  /** 正展开着的那张回话卡片在不在这件事里 */
+  const openCard = () =>
+    props
+      .t()
+      .items.find(
+        (i) => i.kind === "decision" && i.d.id === props.ctx.openDecision(),
+      );
+  // 单项并成一组、换了分区时行会重挂：卡片原来展开着就接着展开
+  const open = signal(untracked(() => !!openCard()));
   const story = () => thingStory(props.t());
   /** 排期里今天该跟的 */
   const scheduled = () => todayStories().find((i) => i.id === story()) ?? null;
@@ -1169,7 +1293,7 @@ function ThingRow(props: { t: () => Thing; ctx: RowCtx }) {
     const d = scheduled()?.due;
     return d ? formatDue(d) : null;
   };
-  /** 点「去需求」看哪条：主对话；全是 Slack 里派生的就看在跑的、等你的、最新的 */
+  /** 点「去任务」看哪条：主对话；全是 Slack 里派生的就看在跑的、等你的、最新的 */
   const main = () => {
     const id = story();
     if (!id) return null;
@@ -1182,14 +1306,13 @@ function ThingRow(props: { t: () => Thing; ctx: RowCtx }) {
       null
     );
   };
-  const toReview = () =>
-    props.t().need === "review"
-      ? props.t().items.flatMap((i) => (i.kind === "review" ? [i.t.id] : []))
-      : [];
   return (
+    <View>
     <If
       when={props.t().items.length > 1 || story() !== null}
-      else={<ItemRow i={() => props.t().items[0]} ctx={props.ctx} />}
+      else={
+        <ItemRow i={() => props.t().items[0]} ctx={props.ctx} whole={props.t} />
+      }
     >
       <View
         class={`border-b border-border ${open() ? "bg-muted/40" : ""}`}
@@ -1202,7 +1325,10 @@ function ThingRow(props: { t: () => Thing; ctx: RowCtx }) {
             open.set(next);
             // 点开就把最急的那一项也展开，回话卡片、待办直接能操作，不用再点一下
             const first = props.t().items[0];
-            if (!next) return;
+            if (!next) {
+              if (openCard()) props.ctx.toggleDecision(props.ctx.openDecision()!);
+              return;
+            }
             if (first.kind === "decision" && props.ctx.openDecision() !== first.d.id)
               props.ctx.toggleDecision(first.d.id);
             if (first.kind === "todo") {
@@ -1214,7 +1340,6 @@ function ThingRow(props: { t: () => Thing; ctx: RowCtx }) {
           class="flex-1 flex-row items-center gap-3 px-4 py-2.5 active:bg-muted"
         >
           <Disclosure open={open()} />
-          <WhoCell text={itemWho(props.t().items[0])} />
           <View class="flex-1 flex-row items-center gap-2">
             <Text class="shrink text-sm text-card-foreground line-clamp-1">
               {thingTitle(props.t())}
@@ -1225,8 +1350,22 @@ function ThingRow(props: { t: () => Thing; ctx: RowCtx }) {
               {askOf(props.t().items[0])}
             </Text>
           </View>
-          <If when={itemInProgress(props.t().items[0])}>
-            <Spinner />
+          <WhoTag text={itemWho(props.t().items[0])} />
+          <Text
+            testID={`thing-running-${props.t().key}`}
+            class={`text-xs text-muted-foreground ${othersRunning(props.t()) > 0 ? "" : "hidden"}`}
+          >
+            {`另有 ${othersRunning(props.t())} 个对话在做`}
+          </Text>
+          <If
+            when={
+              itemInProgress(props.t().items[0]) || othersRunning(props.t()) > 0
+            }
+          >
+            <BusyIcon
+              taskIds={() => props.t().items.flatMap(runningTaskIds)}
+              testID={`thing-busy-${props.t().key}`}
+            />
           </If>
           <Text
             class={`text-xs ${due() ? "" : "hidden"} ${due()?.overdue ? "text-destructive" : "text-muted-foreground"}`}
@@ -1241,15 +1380,15 @@ function ThingRow(props: { t: () => Thing; ctx: RowCtx }) {
           </Text>
         </Button>
         <View class="flex-row items-center gap-2 pr-4">
-          <If when={toReview().length > 0}>
-            <Button
+          <If when={canFinish(props.t())}>
+            <ActionButton
               testID={`thing-reviewed-${props.t().key}`}
               disabled={props.ctx.reviewing()}
-              onPress={() => props.ctx.review(toReview())}
+              onPress={() => props.ctx.finish([props.t()])}
               class="rounded-md bg-control px-2 py-0.5 active:opacity-70 disabled:opacity-40"
             >
               <Text class="text-xs text-card-foreground">确认完成</Text>
-            </Button>
+            </ActionButton>
           </If>
           <If when={main()}>
             {(m) => (
@@ -1258,7 +1397,7 @@ function ThingRow(props: { t: () => Thing; ctx: RowCtx }) {
                 onPress={() => go({ name: "task", id: m().id })}
                 class="active:opacity-60"
               >
-                <Text class="text-xs text-primary">去需求</Text>
+                <Text class="text-xs text-primary">去任务</Text>
               </Button>
             )}
           </If>
@@ -1274,6 +1413,15 @@ function ThingRow(props: { t: () => Thing; ctx: RowCtx }) {
         </If>
       </View>
     </If>
+      <If when={props.ctx.finishError(props.t().key)}>
+        {(e) => (
+          <Text
+            testID={`thing-finish-error-${props.t().key}`}
+            class="border-b border-border px-4 py-2 text-xs text-destructive"
+          >{`确认完成失败：${e()}`}</Text>
+        )}
+      </If>
+    </View>
   );
 }
 
@@ -1330,14 +1478,14 @@ function WaitingRow(props: { g: () => Task[] }) {
           <Text class="text-xs text-destructive line-clamp-1">{e()}</Text>
         )}
       </If>
-      <Button
+      <ActionButton
         testID={`waiting-finish-${t().id}`}
         disabled={busy()}
-        onPress={() => void finish()}
+        onPress={() => finish()}
         class="rounded-md bg-control px-2 py-0.5 active:opacity-70 disabled:opacity-40"
       >
         <Text class="text-xs text-card-foreground">完成</Text>
-      </Button>
+      </ActionButton>
     </View>
   );
 }
@@ -1383,12 +1531,12 @@ function DecisionRow(props: {
         class="flex-row items-center gap-3 px-4 py-2.5 active:bg-muted"
       >
         <Disclosure open={props.open} />
-        <WhoCell
-          text={whoOf(props.d().taskId, props.d().source, props.d().from)}
-        />
         <Text class="flex-1 text-sm text-card-foreground line-clamp-1">
           {props.d().question}
         </Text>
+        <WhoTag
+          text={whoOf(props.d().taskId, props.d().source, props.d().from)}
+        />
         <Text class="text-xs text-muted-foreground">
           {formatTime(props.d().createdAt)}
         </Text>
@@ -1415,13 +1563,16 @@ function FollowingRow(props: {
         class="flex-row items-center gap-3 px-4 py-2.5 active:bg-muted"
       >
         <Disclosure open={props.open} />
-        <WhoCell
-          text={whoOf(workerOf(props.d()), props.d().source, props.d().from)}
-        />
         <Text class="flex-1 text-sm text-card-foreground line-clamp-1">
           {props.d().question}
         </Text>
-        <Text class="text-xs text-primary">它在按你的指示继续…</Text>
+        <WhoTag
+          text={whoOf(workerOf(props.d()), props.d().source, props.d().from)}
+        />
+        <BusyIcon
+          taskIds={() => [workerOf(props.d())]}
+          testID={`following-busy-${id}`}
+        />
         <Text class="text-xs text-muted-foreground">
           {formatTime(props.d().answeredAt ?? props.d().createdAt)}
         </Text>
@@ -1528,14 +1679,22 @@ const meetingTodos = computed(() =>
 /** 它已经做完、只等你确认的待办单独成组，不和还没动的混在一起 */
 const reviewTodos = computed(() =>
   todayTodos().filter(
-    (t) => t.work?.status === "done" && !isRemindHit(t),
+    (t) =>
+      t.work?.status === "done" &&
+      !isRemindHit(t) &&
+      !isOrphanTodo(t) &&
+      !isAskedByCard(t),
   ),
 );
 const pendingTodos = computed(() =>
   runningFirst(
     todayTodos().filter(
       (t) =>
-        t.work?.status !== "done" && !isRemindHit(t) && !isMeetingTodo(t),
+        t.work?.status !== "done" &&
+        !isRemindHit(t) &&
+        !isMeetingTodo(t) &&
+        !isOrphanTodo(t) &&
+        !isAskedByCard(t),
     ),
   ),
 );
@@ -1560,10 +1719,15 @@ const waitingGroups = computed(() => groupTasks(waitingTasks()));
  * 要你回话 / 确认 / 动手的，和做完了等你确认的，排在列表里；你交代的、它正在做的单独一栏「它在做」；
  * 自动处理的 Slack 消息和在等别人的，折在下面一行
  */
-const handleThings = computed(() =>
-  groupThings(
+const handleThings = computed(() => {
+  // 已经由待办、你的指示代表的执行任务，不再单列一项
+  const shown = new Set([
+    ...todoGroups().flatMap((g) => g.todos.map((t) => t.work?.taskId)),
+    ...followingDecisions().map(workerOf),
+  ]);
+  return groupThings(
     [
-      ...decisions().map((d): ThingItem => ({ kind: "decision", d })),
+      ...openDecisions().map((d): ThingItem => ({ kind: "decision", d })),
       ...confirmTasks().map((t): ThingItem => ({ kind: "confirm", t })),
       ...todoGroups().map((g): ThingItem => ({ kind: "todo", g })),
       ...followingDecisions().map((d): ThingItem => ({ kind: "following", d })),
@@ -1571,33 +1735,60 @@ const handleThings = computed(() =>
       ...waitingGroups().map((ts): ThingItem => ({ kind: "waiting", ts })),
       ...slackInbox().map((i): ThingItem => ({ kind: "inbox", i })),
       ...reviewTasks().map((t): ThingItem => ({ kind: "review", t })),
+      ...runningChats()
+        .filter((t) => !shown.has(t.id))
+        .map((t): ThingItem => ({ kind: "running", t })),
     ],
     (id) => tasks().get(id),
-  ),
-);
+  );
+});
 export const yourThings = computed(() =>
   handleThings().filter((t) => needsYou(t.need)),
 );
+/** 这个对话属于哪件等你处理的事；没有就是 undefined */
+export const thingOfTask = (id: string, storyId: string | null) =>
+  yourThings().find(
+    (t) =>
+      (storyId !== null && thingStory(t) === storyId) ||
+      t.items.some((i) => {
+        if (i.kind === "review") return i.t.id === id;
+        if (i.kind === "waiting") return i.ts.some((x) => x.id === id);
+        return (
+          i.kind === "todo" &&
+          i.g.todos.some(
+            (x) =>
+              x.work?.taskId === id ||
+              originOfTodo(x, (k) => tasks().get(k)) === id,
+          )
+        );
+      }),
+  );
 /** 还没做完、要你回话 / 确认 / 动手的 */
 const urgentThings = computed(() =>
   yourThings().filter((t) => t.need !== "review"),
 );
-/** 你交代的、它正在做的：现在不用你动手，停下来才回到「待你处理」 */
-const doingThings = computed(() =>
-  handleThings().filter((t) => t.need === "following"),
-);
-/** 做完了、只差你确认的 */
-const reviewThings = computed(() =>
-  yourThings().filter((t) => t.need === "review"),
-);
-const runReviewIds = computed(() =>
-  reviewThings().flatMap((t) =>
-    t.items.flatMap((i) => (i.kind === "review" ? [i.t.id] : [])),
-  ),
-);
 /** 今天要跟的 Meegle 需求（排期覆盖今天、已逾期未提测、漏排期）；缺陷在「Meegle 需求」页里分组批量处理 */
 const todayStories = computed(() =>
   todayMeegle().filter((i) => i.kind !== "bug"),
+);
+/** 你交代的、它正在做的：现在不用你动手，停下来才回到「待你处理」；等你回话的事里另有对话在跑的，那几个也列进来 */
+const doingThings = computed(() => {
+  // 只是对话在跑、没别的事的需求：Meegle 区那一行已经写着「它在做」，不再列一遍
+  const listed = new Set(todayStories().map((i) => i.id));
+  return handleThings().flatMap((t) => {
+    // 主对话在等你时，Meegle 区那一行写的是「等你确认」，看不出另有对话在跑，所以这里不去重
+    const part = runningPart(t);
+    if (part) return [part];
+    const story = thingStory(t);
+    return t.need === "following" &&
+      !(story && listed.has(story) && t.items.every((i) => i.kind === "running"))
+      ? [t]
+      : [];
+  });
+});
+/** 做完了、只差你确认的 */
+const reviewThings = computed(() =>
+  yourThings().filter((t) => t.need === "review"),
 );
 /** 已经在「待你处理」「它在做」里占了一行的需求 */
 const shownStories = computed(
@@ -1760,16 +1951,21 @@ export function TodayView() {
     retrying.set(false);
   };
   const reviewing = signal(false);
-  const reviewError = signal<string | null>(null);
+  const reviewError = signal<{ keys: string[]; text: string } | null>(null);
   /** 确认完成：从「待你处理」挪进「已完成」 */
-  const review = async (ids: string[]) => {
-    if (reviewing() || ids.length === 0) return;
+  const finish = async (things: Thing[]) => {
+    if (reviewing() || things.length === 0) return;
     reviewing.set(true);
     reviewError.set(null);
     try {
-      upsertTasks(await getApi().reviewTasks(ids));
+      await finishThings(
+        things,
+        things.length === 1
+          ? thingTitle(things[0])
+          : `做完了的 ${things.length} 件事`,
+      );
     } catch (e) {
-      reviewError.set(errText(e));
+      reviewError.set({ keys: things.map((t) => t.key), text: errText(e) });
     } finally {
       reviewing.set(false);
     }
@@ -1790,7 +1986,11 @@ export function TodayView() {
     toggleTodo,
     toggleDecision,
     reviewing,
-    review: (ids) => void review(ids),
+    finish,
+    finishError: (key) => {
+      const e = reviewError();
+      return e?.keys.length === 1 && e.keys[0] === key ? e.text : null;
+    },
   };
   return (
     <Scroll class="flex-1">
@@ -1880,10 +2080,10 @@ export function TodayView() {
           title="待你处理"
           count={yourThings().length + attention().length}
           dot="bg-warning"
-          hint="一件事一行：要你回话、确认或动手的，出错或中断的，还有它做完了等你确认的。没有你点「确认完成」，做完的也一直留在这里"
+          hint="一件事一行：要你回话、确认或动手的，出错或中断的，还有它做完了等你确认的。对话跑完不用你点；整件事做完了点「确认完成」，它名下的对话和待办一起收掉"
         >
           <View>
-            <Each of={urgentThings()} key={thingShape}>
+            <Each of={urgentThings()} key={thingRowKey}>
               {(t) => <ThingRow t={t} ctx={rowCtx} />}
             </Each>
             <If when={attention().length > 0}>
@@ -1916,24 +2116,24 @@ export function TodayView() {
                   )}
                 </If>
                 <If when={pickedRetryable().length > 0}>
-                  <Button
+                  <ActionButton
                     testID="today-attention-retry-picked"
                     disabled={retrying() || dismissing()}
-                    onPress={() => void retry(pickedRetryable())}
+                    onPress={() => retry(pickedRetryable())}
                     class="rounded-md bg-control px-2 py-0.5 active:opacity-70 disabled:opacity-40"
                   >
                     <Text class="text-xs text-foreground">{`重新运行所选 ${pickedRetryable().length}`}</Text>
-                  </Button>
+                  </ActionButton>
                 </If>
                 <If when={picked().length > 0}>
-                  <Button
+                  <ActionButton
                     testID="today-attention-delete-picked"
                     disabled={dismissing()}
-                    onPress={() => void dismiss(picked())}
+                    onPress={() => dismiss(picked())}
                     class="rounded-md border border-destructive px-2 py-0.5 active:bg-muted disabled:opacity-40"
                   >
                     <Text class="text-xs text-destructive">{`删除所选 ${picked().length}`}</Text>
-                  </Button>
+                  </ActionButton>
                 </If>
               </View>
             </If>
@@ -1951,8 +2151,8 @@ export function TodayView() {
                       return next;
                     })
                   }
-                  onDelete={() => void dismiss([a().id])}
-                  onRetry={() => void retry([a().id])}
+                  onDelete={() => dismiss([a().id])}
+                  onRetry={() => retry([a().id])}
                 />
               )}
             </Each>
@@ -1961,24 +2161,24 @@ export function TodayView() {
                 <Text class="flex-1 text-xs text-muted-foreground">
                   {`做完了，等你确认 ${reviewThings().length}`}
                 </Text>
-                <If when={reviewError()}>
+                <If when={(reviewError()?.keys.length ?? 0) > 1 ? reviewError() : null}>
                   {(e) => (
-                    <Text class="text-xs text-destructive line-clamp-1">{`标记失败：${e()}`}</Text>
+                    <Text class="text-xs text-destructive line-clamp-1">{`确认完成失败：${e().text}`}</Text>
                   )}
                 </If>
-                <If when={runReviewIds().length > 1}>
-                  <Button
+                <If when={reviewThings().length > 1}>
+                  <ActionButton
                     testID="today-review-all"
                     disabled={reviewing()}
-                    onPress={() => void review(runReviewIds())}
+                    onPress={() => finish(reviewThings())}
                     class="rounded-md bg-control px-2 py-0.5 active:opacity-70 disabled:opacity-40"
                   >
                     <Text class="text-xs text-foreground">全部确认完成</Text>
-                  </Button>
+                  </ActionButton>
                 </If>
               </View>
             </If>
-            <Each of={reviewThings()} key={thingShape}>
+            <Each of={reviewThings()} key={thingRowKey}>
               {(t) => <ThingRow t={t} ctx={rowCtx} />}
             </Each>
           </View>
@@ -1988,10 +2188,10 @@ export function TodayView() {
           title="它在做"
           count={doingThings().length}
           dot="bg-primary"
-          hint="你交代过、它正在做的，现在不用你动手；做完、或要你拿主意时回到「待你处理」"
+          hint="它正在做的，现在不用你动手：同一个需求或 worktree 里有一个对话在跑就算，都停下时回到「待你处理」；其中有对话要你拿主意的，两边各列一行"
         >
           <View>
-            <Each of={doingThings()} key={thingShape}>
+            <Each of={doingThings()} key={thingRowKey}>
               {(t) => <ThingRow t={t} ctx={rowCtx} />}
             </Each>
           </View>
@@ -2011,7 +2211,7 @@ export function TodayView() {
             </Button>
             <If when={showOthers()}>
               <ListCard>
-                <Each of={otherThings()} key={thingShape}>
+                <Each of={otherThings()} key={thingRowKey}>
                   {(t) => <ThingRow t={t} ctx={rowCtx} />}
                 </Each>
               </ListCard>

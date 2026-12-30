@@ -3,8 +3,9 @@ import { Button, Tooltip } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import type { Task, TaskStatus, TerminalSession } from "../../../protocol/src/index";
 import { getApi } from "../boot";
+import { ActionButton } from "./ActionButton";
 import { formatTime, promptTitle } from "../format";
-import { Spinner } from "./Rows";
+import { Spinner } from "./Spinner";
 import { Icon, type IconColor, type IconName } from "./Icon";
 import { ShellTab, openShell, removeShell } from "./ShellPanes";
 import { backTo, go } from "../nav";
@@ -46,6 +47,8 @@ const isWaiting = (s: TaskStatus) =>
  */
 export function shownStatus(t: Task): TaskStatus {
   if (t.pendingConfirm) return "waiting_decision";
+  // 只画在终端里的框（工具权限、MCP 表单）：同样卡着等你
+  if (t.status === "running" && t.terminalDialog) return "waiting_decision";
   if (t.status === "running" && decisions().some((d) => d.taskId === t.id))
     return "waiting_decision";
   return t.status;
@@ -131,7 +134,7 @@ function TabItem(props: {
   /** 不挂 worktree 也不挂需求的任务不在侧边栏里，没有「移除」一说 */
   removable: boolean;
   active: boolean;
-  onClose: (t: Task) => void;
+  onClose: (t: Task) => Promise<void>;
   /** 点页签：切到这条（看着草稿时点当前这条，就是切回它，草稿页签留着） */
   onSelect: (t: Task) => void;
   closing: boolean;
@@ -174,7 +177,7 @@ function TabItem(props: {
       </Button>
       <If when={!props.main && props.removable && removable(props.t())} else={<View class="w-2" />}>
         <View class="w-6 items-center pr-1">
-          <Button
+          <ActionButton icon
             testID={`wt-tab-close-${props.t().id}`}
             accessibilityLabel="从侧边栏移除"
             disabled={props.closing}
@@ -186,10 +189,10 @@ function TabItem(props: {
                 </Text>
               </Tooltip>
             }
-            class={`h-5 w-5 items-center justify-center rounded hover:bg-muted disabled:opacity-40 ${props.active ? "" : "hidden group-hover:flex"}`}
+            class={`h-5 w-5 items-center justify-center rounded hover:bg-muted disabled:opacity-40 ${props.active || props.closing ? "" : "hidden group-hover:flex"}`}
           >
             <Icon name="x" size={11} strokeWidth={2.5} />
-          </Button>
+          </ActionButton>
         </View>
       </If>
     </View>
@@ -249,14 +252,23 @@ export function WorktreeTabs(props: {
     story()?.history.filter((t) => t.id !== props.task().id) ?? [];
   const tabs = computed(() => {
     const s = story();
-    if (s)
-      return s.open.some((t) => t.id === props.task().id)
-        ? s.open
-        : [...s.open, props.task()];
     const p = path();
-    // 不挂 worktree 的任务：只有它自己一个页签，照样能在旁边开终端
-    if (!p) return [props.task()];
-    const list = sidebarGroups().find((g) => g.path === p)?.tasks ?? [];
+    /** 侧边栏里这条任务所在的那一行 */
+    const row = sidebarGroups().find((g) =>
+      p ? g.path === p : g.tasks.some((t) => t.id === props.task().id),
+    );
+    if (s) {
+      // 并进这一行的排期任务不在 storyTasks 里，补在后面
+      const extra = (row?.tasks ?? []).filter((t) =>
+        t.objectKey?.startsWith("meegle-schedule:"),
+      );
+      const open = [...s.open, ...extra.filter((t) => !s.open.includes(t))];
+      return open.some((t) => t.id === props.task().id)
+        ? open
+        : [...open, props.task()];
+    }
+    // 不挂 worktree 的任务：多半只有它自己一个页签，照样能在旁边开终端
+    const list = row?.tasks ?? [];
     return list.some((t) => t.id === props.task().id)
       ? list
       : [props.task(), ...list];
@@ -272,16 +284,20 @@ export function WorktreeTabs(props: {
       if (p) void getApi().terminalsIn(p).then(upsertTerminalSessions).catch(() => {});
     });
   });
+  const adding = signal(false);
   const addShell = () => {
+    if (adding()) return;
+    adding.set(true);
     error.set(null);
     const p = path();
     openShell({ taskId: props.task().id, ...(p ? { cwd: p } : {}) })
       .then((id) => props.onShellSelect(id))
-      .catch((e: Error) => error.set(e.message));
+      .catch((e: Error) => error.set(e.message))
+      .finally(() => adding.set(false));
   };
-  const closeShell = (id: string) => {
+  const closeShell = async (id: string) => {
     error.set(null);
-    removeShell(id).catch((e: Error) => error.set(e.message));
+    await removeShell(id).catch((e: Error) => error.set(e.message));
   };
   /** 「＋」：对话和终端各是各的，点了再选开哪种 */
   const add = () =>
@@ -333,7 +349,7 @@ export function WorktreeTabs(props: {
                   main={story()?.main?.id === t().id}
                   removable={!!path() || !!story()}
                   active={!props.drafting && !props.shell && !props.viewingDiff && t().id === props.task().id}
-                  onClose={(x) => void close(x)}
+                  onClose={close}
                   onSelect={(x) =>
                     x.id === props.task().id
                       ? props.onTaskSelect?.()
@@ -413,10 +429,12 @@ export function WorktreeTabs(props: {
                 </View>
               </View>
             </If>
-            <Button
+            <ActionButton icon
               testID="wt-tab-new"
               accessibilityLabel="新开对话或终端"
-              onPress={add}
+              loading={adding()}
+              // 弹菜单不算在等；选了「新终端」才由 loading 转圈
+              onPress={async () => add()}
               tooltip={
                 <Tooltip class="rounded-md border border-border bg-popover px-2 py-1 shadow-md">
                   <Text class="text-xs text-popover-foreground">新开对话或终端</Text>
@@ -425,7 +443,7 @@ export function WorktreeTabs(props: {
               class="items-center justify-center rounded-md px-2.5 py-1.5 hover:bg-muted"
             >
               <Icon name="plus" size={14} />
-            </Button>
+            </ActionButton>
             <If when={history().length > 0}>
               <Button
                 testID="wt-tab-history"

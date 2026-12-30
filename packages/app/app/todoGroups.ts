@@ -1,4 +1,4 @@
-import type { Task, Todo } from "../../protocol/src/index";
+import type { ReplyTarget, Task, Todo } from "../../protocol/src/index";
 
 /**
  * 同一件事的待办折成一组：派活链（A 记的待办交给 B 做、B 又记了一条…）连在一起的、
@@ -42,7 +42,7 @@ export const storyIdOf = (t: Pick<Task, "objectKey" | "workspace">) =>
   null;
 
 /**
- * 待办说的是哪件 Meegle 事：先看它的任务；任务看不出来才看字面，
+ * 待办说的是哪件 Meegle 事：agentd 存下的 storyId 为准（说明会被改写，链接可能早没了）；没存的看它的任务；任务看不出来才看字面，
  * 字面上同时提到好几个的不算（不然两个需求会被它串成一件）。
  */
 export const idsOfTodo = (
@@ -50,12 +50,46 @@ export const idsOfTodo = (
   taskOf: (id: string) => Task | undefined,
 ): string[] => {
   const own = t.taskId ? idsOfTask(taskOf(t.taskId)) : [];
-  if (own.length) return [...new Set(own)];
+  if (t.storyId || own.length)
+    return [...new Set([...(t.storyId ? [t.storyId] : []), ...own])];
   const said = [
     ...new Set(idsInText(`${t.title}\n${t.detail ?? ""}\n${t.link ?? ""}`)),
   ];
   return said.length === 1 ? said : [];
 };
+
+/**
+ * 待办跟着哪个对话算一件事。周报会把好几个需求都过一遍，顺手给某个需求记的待办是那个需求的事，
+ * 不跟着周报走——不然周报要你回话的卡片会被这条待办带进那个需求里。没点名需求的仍算周报自己的。
+ */
+export const originOfTodo = (
+  t: Todo,
+  taskOf: (id: string) => Task | undefined,
+): string | null =>
+  t.taskId &&
+  taskOf(t.taskId)?.objectKey?.startsWith("weekly-report:") &&
+  idsOfTodo(t, taskOf).length
+    ? null
+    : t.taskId;
+
+/**
+ * 任务所在的功能 worktree（主仓之外另开的那个目录），和 agentd 的 taskFeatureWorktree 一致：
+ * 同一个 worktree 里先后开的对话共用一个分支、一份没提交的改动，算同一件事（侧边栏也是按它归成一行）。
+ * 主仓里什么事都可能做，不能凭目录归。
+ */
+export const featureWorktreeOf = (
+  t: Pick<Task, "workspace"> | undefined,
+): string | null => {
+  const w = t?.workspace;
+  return w?.path && w.repoPath && w.path !== w.repoPath ? w.path : null;
+};
+
+/**
+ * 回复目标所在的 Slack 线程，和线程会话键同一写法。同一个线程先后可能由两个对话接手
+ * （开头那条归整段私信的对话，后面的回复另起），任务的会话键对不上，靠它认出是一件事。
+ */
+export const threadKeyOf = (r: ReplyTarget | null | undefined): string | null =>
+  r?.threadTs ? `slack:${r.channel}:${r.threadTs}` : null;
 
 export const plainTodoTitle = (title: string) => title.replace(/^跟进：/, "");
 
@@ -101,9 +135,12 @@ export function groupTodos(
   };
   const meegle = list.map((t) => idsOfTodo(t, taskOf));
   list.forEach((t, i) => {
-    if (t.taskId) link(`task:${t.taskId}`, i);
+    const origin = originOfTodo(t, taskOf);
+    if (origin) link(`task:${origin}`, i);
     if (t.work) link(`task:${t.work.taskId}`, i);
     for (const id of meegle[i]) link(`meegle:${id}`, i);
+    const thread = threadKeyOf(t.replyTarget);
+    if (thread) link(thread, i);
   });
   const groups = new Map<number, number[]>();
   list.forEach((_, i) => {

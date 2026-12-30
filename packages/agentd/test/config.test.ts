@@ -37,7 +37,7 @@ test('loadConfig fills defaults when config.yaml is missing', async () => {
     terminalIdleMinutes: 30,
     slack: { pollSeconds: 60, maxRepliesPerHour: 20, backend: 'auto', debounceSeconds: 45 },
     calendar: { enabled: true, pollSeconds: 300, calendarIds: ['primary'] },
-    meegle: { enabled: true, pollSeconds: 600, projectKey: null, host: 'project.larksuite.com', serverNode: 'Server Development', frontendNode: 'Admin Frontend Development', systemRepos: { new: null, old: null }, systemPatterns: { new: null, old: null }, storyField: null },
+    meegle: { enabled: true, pollSeconds: 600, projectKey: null, host: 'project.larksuite.com', serverNode: 'Server Development', frontendNode: 'Admin Frontend Development', systemRepos: { new: null, old: null }, systemPatterns: { new: null, old: null }, storyField: null, techDocField: null },
     approval: { origin: null, objects: null },
     release: null,
     learning: { enabled: true, model: 'sonnet' },
@@ -48,13 +48,13 @@ test('company-specific settings (approval, release, system patterns) come from c
   const p = resolvePaths(tmpHome)
   await ensureDataDir(p)
   await writeFile(p.config, [
-    'meegle:', '  storyField: field_abc123', '  systemPatterns: { new: 新后台 }',
+    'meegle:', '  storyField: field_abc123', '  techDocField: field_doc456', '  systemPatterns: { new: 新后台 }',
     'approval:', '  origin: https://approval.example.com',
     'release:', '  gitlabHost: gitlab.example.com', '  project: acme/shop-admin',
     '  assets: { hk: "https://a.example.com/{app}/index.html", us: "https://b.example.com/{app}/index.html" }',
   ].join('\n'))
   const c = await loadConfig(p)
-  expect(c.meegle).toMatchObject({ storyField: 'field_abc123', systemPatterns: { new: '新后台', old: null } })
+  expect(c.meegle).toMatchObject({ storyField: 'field_abc123', techDocField: 'field_doc456', systemPatterns: { new: '新后台', old: null } })
   expect(c.approval).toEqual({ origin: 'https://approval.example.com', objects: null })
   expect(new RegExp(c.release!.usPattern).test('发 US')).toBe(true)
   await writeFile(p.config, 'approval:\n  origin: approval.example.com/x\n')
@@ -99,9 +99,13 @@ test('watchConfig picks up an edited config.yaml and ignores a broken one', asyn
   await until(() => applied.length > 0)
   expect(cur.maxConcurrency).toBe(4)
   await new Promise((r) => setTimeout(r, 30))
+  await writeFile(p.config, 'maxConcurrency: 0\n')
+  await until(() => applied.length > 1)
+  expect(cur.maxConcurrency).toBe(0)
+  await new Promise((r) => setTimeout(r, 30))
   await writeFile(p.config, 'maxConcurrency: 99\n')
   await until(() => errors.length > 0)
   expect(errors[0]).toContain('maxConcurrency')
-  expect(cur.maxConcurrency).toBe(4)
+  expect(cur.maxConcurrency).toBe(0)
   stop()
 })

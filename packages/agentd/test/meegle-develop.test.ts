@@ -10,6 +10,8 @@ import { answerDecision } from '../src/decisions.js'
 import { Ledger } from '../src/ledger/ledger.js'
 import { devRepoOf, kickstartBranchRe, kickstartPrompt, meegleKey, startMeegleDev, withWork } from '../src/meegle/develop.js'
 import { ensureDataDir, resolvePaths } from '../src/paths.js'
+import { endTurn } from '../src/runner/turn-end.js'
+import { relatedOpenTodos } from '../src/todo-thread.js'
 import { listWorktrees } from '../src/worktrees.js'
 
 let ledger: Ledger
@@ -132,6 +134,19 @@ test('确认后建 worktree 开发，开发任务接着挂在需求上、带上�
   expect(withWork([item('24000222'), item('24000333', 'bug')], ledger).map((i) => i.work)).toEqual([{ taskId: enqueued[0].id, status: 'queued' }, null])
 })
 
+test('忽略开发计划：任务收尾为 done，但需求那一行标 shelved，不当成做完了', async () => {
+  const t = await startMeegleDev('24000111', null, deps([item('24000111')]))
+  ledger.updateTask(t.id, { status: 'running' })
+  await proposeDev(ctx(t), { question: 'q', context: 'c', plan: 'p', notify: false, worktree: wt })
+  ledger.updateTask(t.id, { status: 'waiting_decision' })
+  const [d] = ledger.listDecisions({ status: 'pending' })
+  await answerDecision(d.id, { action: 'dismiss', text: null }, deps([item('24000111')]) as never)
+  expect(withWork([item('24000111')], ledger)[0].work).toEqual({ taskId: t.id, status: 'done', shelved: true })
+  // 真做完的不带 shelved
+  ledger.updateTask(t.id, { summary: '开发完成' })
+  expect(withWork([item('24000111')], ledger)[0].work).toEqual({ taskId: t.id, status: 'done' })
+})
+
 test('手动派活（没有 Slack 会话）同一任务再提开发提议：旧提议作废，只留一张', async () => {
   const t = ledger.createTask({ source: 'adhoc', prompt: '改留言记录页', cwd: root })
   ledger.updateTask(t.id, { status: 'running' })
@@ -249,4 +264,90 @@ test('complete_todo：替用户做完的待办由 agent 直接勾掉，不用用
   const b = ledger.listTodos({ status: 'open' }).find((x) => x.title === 'b')!
   await completeTodo(ctx(t), { id: b.id })
   expect(ledger.listTodos({ status: 'open' }).map((x) => x.title).sort()).toEqual(['a', '别的会话的事'])
+})
+
+test('周报给不同需求记的待办各算各的：不要求改写别的需求那条，需求那头也不会连到周报的其他待办', async () => {
+  const weekly = ledger.createTask({ source: 'adhoc', prompt: '/weekly-report', cwd: root, objectKey: 'weekly-report:2026-12-21' })
+  const dev = ledger.createTask({ source: 'adhoc', prompt: 'x', cwd: root, objectKey: 'meegle:24000222' })
+  for (const t of [weekly, dev]) ledger.updateTask(t.id, { status: 'running' })
+  const titles = (t: Task) => relatedOpenTodos(ledger, t).map((x) => x.title).sort()
+
+  expect(await addTodo(ctx(weekly), { title: '推进 m-24000222 的节点' })).toContain('已记入')
+  expect(await addTodo(ctx(weekly), { title: '推进 m-24000333 的节点' })).toContain('已记入')
+  expect(await addTodo(ctx(weekly), { title: '核对口径' })).toContain('已记入')
+  // 同一个需求的仍然只留一条，提示里只列它
+  const again = await addTodo(ctx(weekly), { title: 'm-24000222 还要补排期' })
+  expect(again).toContain('推进 m-24000222 的节点')
+  expect(again).not.toContain('24000333')
+
+  // 需求的对话只看到自己那条，能改写、能勾掉；周报自己记的都还管得到
+  expect(titles(dev)).toEqual(['推进 m-24000222 的节点'])
+  expect(titles(weekly)).toEqual(['推进 m-24000222 的节点', '推进 m-24000333 的节点', '核对口径'].sort())
+  await completeTodo(ctx(dev), {})
+  expect(titles(weekly)).toEqual(['推进 m-24000333 的节点', '核对口径'].sort())
+})
+
+test('手动记的待办被需求对话改写、丢了需求链接后，仍认得是同一件事，收尾不再补一条「跟进」', async () => {
+  const manual = ledger.createTodo({
+    taskId: null,
+    title: '接口已上 canary，开发联调',
+    detail: '需求 https://project.larksuite.com/p/story/detail/24000222',
+    link: null,
+    due: null,
+    replyTarget: null,
+  })
+  const t = ledger.createTask({ source: 'adhoc', prompt: 'x', cwd: root, objectKey: 'meegle:24000222' })
+  ledger.updateTask(t.id, { status: 'running' })
+  await addTodo(ctx(t), { title: '24000222：告诉后端接口有问题', detail: '盯上线顺序', replaceId: manual.id })
+  expect(relatedOpenTodos(ledger, t).map((x) => x.id)).toEqual([manual.id])
+
+  endTurn(ledger, t.id, '已提测\n\n## 还需要你做\n1. 告诉后端接口有问题')
+  expect(ledger.listTodos({ status: 'open' }).map((x) => x.id)).toEqual([manual.id])
+  expect(ledger.getTask(t.id)?.status).toBe('waiting_you')
+})
+
+test('同一个需求从私信开头、线程回复、需求 worktree 三个对话进来，待办始终认得是一件事，也不互相覆盖', async () => {
+  const story = 'https://project.larksuite.com/p/story/detail/24000222'
+  const thread = '1798000000.000100'
+  const slackTask = (objectKey: string, ts: string) =>
+    ledger.createTask({
+      source: 'slack', prompt: 'x', cwd: root, objectKey,
+      trigger: { kind: 'slack', channel: 'D1', channelName: 'alice', isDm: true, ts, replyThreadTs: thread, permalink: `https://x.slack.com/archives/D1/p${ts.replace('.', '')}`, userId: 'U1', userName: 'alice', playbookId: 'qa', model: null },
+    } as Parameters<Ledger['createTask']>[0])
+  const open = () => ledger.listTodos({ status: 'open' })
+
+  // 开头那条归整段私信的对话，线程里的回复另起了一个：正文点了同一个需求，不准再记一条
+  const head = slackTask('slack:D1', thread)
+  await addTodo(ctx(head), { title: '发生产', detail: story })
+  const [first] = open()
+  expect(first.storyId).toBe('24000222')
+  const reply = slackTask(`slack:D1:${thread}`, '1798000500.000100')
+  expect(await addTodo(ctx(reply), { title: '确认服务端已发', detail: `需求 ${story}` })).toContain('这次没有记')
+  // 没带链接，靠同一个线程也认得
+  expect(await addTodo(ctx(reply), { title: '确认服务端已发' })).toContain('这次没有记')
+  expect(open()).toHaveLength(1)
+
+  // 需求对话改写时丢了链接、只提到一个缺陷：归属不变
+  await addTodo(ctx(reply), { title: '确认服务端已发', detail: '找后端', separate: true })
+  const second = open().find((x) => x.id !== first.id)!
+  const dev = ledger.createTask({ source: 'adhoc', prompt: '提 mr', cwd: root, objectKey: 'meegle:24000222' })
+  ledger.updateTask(dev.id, { status: 'running', startedAt: new Date(Date.now() - 1000).toISOString() })
+  await addTodo(ctx(dev), { title: '找人合并 !12', detail: '不含缺陷 https://project.larksuite.com/p/issue/detail/24000999', replaceId: first.id })
+  expect(ledger.getTodo(first.id)?.storyId).toBe('24000222')
+
+  // 这一轮已经改写过一条：收尾兜底不能再拿整节回复盖掉另一条
+  endTurn(ledger, dev.id, '已提 MR\n\n**还需要你做**\n1. 找人合并')
+  expect(ledger.getTodo(second.id)).toMatchObject({ title: '确认服务端已发', detail: '找后端' })
+  expect(open()).toHaveLength(2)
+})
+
+test('整段私信里靠正文链接找到的待办，改写时不带链接也认；换了话题点名别的需求，归属跟着换', async () => {
+  const url = (id: string) => `https://project.larksuite.com/p/story/detail/${id}`
+  const manual = ledger.createTodo({ taskId: null, title: '联调', detail: url('24000222'), link: null, due: null, replyTarget: null })
+  const dm = ledger.createTask({ source: 'slack', prompt: 'x', cwd: root, objectKey: 'slack:D1' })
+  expect(await addTodo(ctx(dm), { title: '联调完提测', detail: url('24000222') })).toContain(manual.id)
+  await addTodo(ctx(dm), { title: '联调完提测', replaceId: manual.id })
+  expect(ledger.getTodo(manual.id)).toMatchObject({ title: '联调完提测', storyId: '24000222' })
+  await addTodo(ctx(dm), { title: '改排期', detail: url('24000333'), replaceId: manual.id })
+  expect(ledger.getTodo(manual.id)?.storyId).toBe('24000333')
 })

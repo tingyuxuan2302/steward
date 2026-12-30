@@ -240,6 +240,17 @@ test('dismiss closes the task without sending', async () => {
   expect(ledger.getTask(t.id)).toMatchObject({ status: 'done', summary: '已忽略：q' })
 })
 
+test('dismiss with an open todo leaves the task waiting on you until the todo is checked off', async () => {
+  const { t, d, deps } = setup()
+  const todo = ledger.createTodo({ taskId: t.id, title: '确认文案', detail: null, link: null, due: null, replyTarget: null })
+  await answerDecision(d.id, { action: 'dismiss', text: null }, deps)
+  expect(ledger.getDecision(d.id)!.status).toBe('dismissed')
+  expect(ledger.getTodo(todo.id)!.status).toBe('open')
+  expect(ledger.getTask(t.id)).toMatchObject({ status: 'waiting_you', summary: '待你跟进：确认文案', reviewedAt: null })
+  ledger.completeTodo(todo.id)
+  expect(ledger.getTask(t.id)!.status).toBe('done')
+})
+
 test('answering twice or sending without a target fails', async () => {
   const { d, deps, t } = setup()
   await answerDecision(d.id, { action: 'dismiss', text: null }, deps)
@@ -490,10 +501,10 @@ test('instructPrompt on a dev card: no defaulting unanswered questions, asking s
   expect(slack).toContain('不要替我按推荐项定')
   expect(slack).toContain('wait_for_reply')
   expect(slack).toContain('reply_slack')
-  expect(slack).toContain('send_slack_message')
+  expect(slack).toContain('slack_send_message')
   const local = instructPrompt({ ...base, replyTarget: null }, '问下小九')
   expect(local).not.toContain('reply_slack')
-  expect(local).toContain('send_slack_message')
+  expect(local).toContain('slack_send_message')
   expect(local).toContain('wait_for_reply')
   expect(local).not.toContain('发不了消息')
 })

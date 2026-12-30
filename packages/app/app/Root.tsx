@@ -6,6 +6,7 @@ import { onNoticePress, setBadge, setMainWindow } from './notify'
 import { panes } from './paneWidth'
 import { connection } from './store'
 import { Composer } from './views/Composer'
+import { FinishAsk } from './views/FinishAsk'
 import { GlobalSearch } from './views/GlobalSearch'
 import { HistoryView } from './views/HistoryView'
 import { MeegleView } from './views/MeegleView'
@@ -92,6 +93,7 @@ export function Root() {
       <ReminderCards />
       <GlobalSearch />
       <NewTask />
+      <FinishAsk />
     </View>
   )
 }

@@ -1,7 +1,7 @@
 // 常驻的 `slackctl listen --mentions-or-dms`：实时收私信与 @我。进程退出后按退避重启。
 import type { ChildProcess } from "node:child_process";
 import { spawn as nodeSpawn } from "node:child_process";
-import { createInterface } from "node:readline";
+import { LineSplitter } from "../lines.js";
 import type { SlackMessage } from "./client.js";
 
 export const SLACKCTL_LOGIN = "slackctl auth import-desktop";
@@ -42,10 +42,14 @@ export class SlackctlListener {
     this.stopped = false;
     const child = this.deps.spawn!();
     this.child = child;
-    const rl = createInterface({ input: child.stdout! });
-    rl.on("line", (line) => this.handle(line));
+    const splitter = new LineSplitter();
+    child.stdout!.on("data", (chunk: Buffer | string) => {
+      for (const line of splitter.push(chunk)) this.handle(line);
+    });
+    child.stdout!.on("end", () => {
+      for (const line of splitter.end()) this.handle(line);
+    });
     child.on("exit", () => {
-      rl.close();
       this.child = null;
       if (this.stopped) return;
       const delay = Math.min(5000 * 2 ** this.attempt, 300_000);

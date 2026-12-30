@@ -1,6 +1,7 @@
 import { Scroll, Text, View, computed, effect, signal } from 'nsh'
-import { Button, Tabs, Tooltip } from 'nsh/base'
+import { Tabs, Tooltip } from 'nsh/base'
 import { getApi } from '../boot'
+import { ActionButton } from './ActionButton'
 import { terminalSessions, upsertTerminalSessions } from '../store'
 import { Toolbar } from './Chrome'
 import { ShellPanes, ShellTab, markFreshShell, openShell, removeShell } from './ShellPanes'
@@ -36,19 +37,19 @@ export function TerminalTabs(props: { pick?: () => string | null }) {
     return list.find((s) => s.id === picked()) ?? list[0] ?? null
   })
 
-  const add = () => {
+  const add = async () => {
     error.set(null)
-    openShell({ taskId: null })
+    await openShell({ taskId: null })
       .then((id) => picked.set(id))
       .catch((e: Error) => error.set(e.message))
   }
-  const remove = (id: string) => {
+  const remove = async (id: string) => {
     error.set(null)
-    removeShell(id).catch((e: Error) => error.set(e.message))
+    await removeShell(id).catch((e: Error) => error.set(e.message))
   }
 
   const addButton = () => (
-    <Button
+    <ActionButton icon
       testID="term-add"
       accessibilityLabel="在家目录里开一个终端"
       onPress={add}
@@ -60,7 +61,7 @@ export function TerminalTabs(props: { pick?: () => string | null }) {
       class="items-center justify-center rounded-md px-2.5 py-1.5 hover:bg-muted active:opacity-70"
     >
       <Icon name="plus" size={14} />
-    </Button>
+    </ActionButton>
   )
 
   return (

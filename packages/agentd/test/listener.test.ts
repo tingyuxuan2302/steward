@@ -35,4 +35,13 @@ describe("SlackctlListener", () => {
     );
     expect(dm).toEqual([true, true, true, false]);
   });
+
+  it("正文带 U+2028 / U+2029 的消息不会漏", async () => {
+    const text = "x\u2028y\u2029z";
+    const events = run([
+      { type: "message", channel: "C1", user: "U1", ts: "1.1", text },
+    ]) as ListenerEvent[] & { flush(): Promise<void> };
+    await events.flush();
+    expect(events.map((e) => (e.kind === "message" ? e.message.text : null))).toEqual([text]);
+  });
 });

@@ -148,12 +148,15 @@ export function ReminderBell() {
         <Button
           testID="reminder-bell"
           accessibilityLabel={count() ? `提醒，${count()} 件事等你处理` : "提醒"}
-          class="flex-row items-center gap-1 rounded-md px-2 py-1 hover:bg-sidebar-accent"
+          class="relative h-7 w-7 items-center justify-center rounded-md hover:bg-sidebar-accent active:bg-sidebar-accent"
         >
-          <Icon name="bell" size={15} color={count() ? "sidebar-foreground" : "muted-foreground"} strokeWidth={1.75} />
-          <View class={`rounded-full bg-destructive px-1.5 py-0.5 ${count() ? "" : "hidden"}`}>
-            <Text testID="reminder-count" class="text-[11px] font-semibold leading-none text-white">
-              {String(count())}
+          <Icon name="bell" size={16} color={count() ? "sidebar-foreground" : "muted-foreground"} strokeWidth={1.75} />
+          {/* 角标叠在铃铛右上角；左边固定，数字变长时往右长，不盖住铃铛 */}
+          <View
+            class={`absolute left-[16px] top-[1px] h-[13px] min-w-[13px] items-center justify-center rounded-full bg-destructive px-[3px] dark:bg-[#e5383b] ${count() ? "" : "hidden"}`}
+          >
+            <Text testID="reminder-count" class="text-[9px] font-semibold leading-none text-white">
+              {count() > 99 ? "99+" : String(count())}
             </Text>
           </View>
         </Button>

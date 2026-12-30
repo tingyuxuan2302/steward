@@ -2,9 +2,11 @@ import { Scroll, Text, View, cleanup, computed, effect, signal, untracked } from
 import { Button, Input } from 'nsh/base'
 import type { Task } from '../../../protocol/src/index'
 import { getApi } from '../boot'
+import { ActionButton } from './ActionButton'
 import { HISTORY_PAGE } from '../net/api'
-import { awaitingReview, taskStatusText, conversationOf, promptTitle, dayKey, dayLabel, formatClock, workspaceLabel } from '../format'
+import { taskStatusText, conversationOf, promptTitle, dayKey, dayLabel, formatClock, workspaceLabel } from '../format'
 import { go } from '../nav'
+import { createSearchRecorder, recentSearches, rememberSearch } from '../recentSearches'
 import { storyOf, storyTitle, tasks as liveTasks } from '../store'
 import { ActivityView } from './ActivityView'
 import { Disclosure, ListCard, Segmented, Toolbar } from './Chrome'
@@ -42,20 +44,23 @@ const headline = (t: Task) => t.summary ?? t.error ?? promptTitle(t.prompt)
 
 const TONE: Record<string, string> = { failed: 'text-destructive', cancelled: 'text-muted-foreground', waiting_decision: 'text-warning-text', waiting_reply: 'text-sky-600', waiting_you: 'text-warning-text', running: 'text-primary', queued: 'text-primary' }
 
-function TaskLine(props: { t: () => Task }) {
+function TaskLine(props: { t: () => Task; onOpen: () => void }) {
   return (
-    <Button testID={`history-task-${props.t().id}`} onPress={() => go({ name: 'task', id: props.t().id })} class="flex-row items-start gap-3 px-4 py-2 pl-10 active:bg-muted">
+    <Button testID={`history-task-${props.t().id}`} onPress={() => {
+      props.onOpen()
+      go({ name: 'task', id: props.t().id })
+    }} class="flex-row items-start gap-3 px-4 py-2 pl-10 active:bg-muted">
       <Text class="w-12 text-xs text-muted-foreground">{formatClock(props.t().createdAt)}</Text>
       <Text class="flex-1 text-sm text-card-foreground line-clamp-2">{headline(props.t())}</Text>
       <If when={props.t().workspace}>{(w) => <Text class="max-w-60 text-xs text-muted-foreground line-clamp-1">{workspaceLabel(w())}</Text>}</If>
-      <If when={props.t().status !== 'done' || awaitingReview(props.t())}>
-        <Text class={`text-xs ${awaitingReview(props.t()) ? 'text-warning-text' : (TONE[props.t().status] ?? 'text-muted-foreground')}`}>{taskStatusText(props.t())}</Text>
+      <If when={props.t().status !== 'done'}>
+        <Text class={`text-xs ${TONE[props.t().status] ?? 'text-muted-foreground'}`}>{taskStatusText(props.t())}</Text>
       </If>
     </Button>
   )
 }
 
-function ThreadBlock(props: { th: () => Thread; dayKey: string; expanded: boolean; onToggle: () => void }) {
+function ThreadBlock(props: { th: () => Thread; dayKey: string; expanded: boolean; onToggle: () => void; onOpen: () => void }) {
   const latest = () => props.th().tasks[0]
   return (
     <View class="border-b border-border">
@@ -68,7 +73,7 @@ function ThreadBlock(props: { th: () => Thread; dayKey: string; expanded: boolea
       <If when={props.expanded}>
         <View class="pb-1">
           <Each of={props.th().tasks} key={(t) => t.id}>
-            {(t) => <TaskLine t={t} />}
+            {(t) => <TaskLine t={t} onOpen={props.onOpen} />}
           </Each>
         </View>
       </If>
@@ -116,11 +121,24 @@ export function HistoryView() {
 
   // 输入停 300ms 再搜
   let timer: ReturnType<typeof setTimeout> | undefined
-  cleanup(() => clearTimeout(timer))
+  const recorder = createSearchRecorder()
+  cleanup(() => {
+    clearTimeout(timer)
+    recorder.stop()
+  })
   const onInput = (v: string) => {
     input.set(v)
+    recorder.typing(v)
     clearTimeout(timer)
     timer = setTimeout(() => q.set(v.trim()), 300)
+  }
+  /** 按回车、点最近搜索：不等停顿，立刻搜 */
+  const searchNow = (v: string) => {
+    recorder.stop()
+    clearTimeout(timer)
+    input.set(v)
+    rememberSearch(v)
+    q.set(v.trim())
   }
   effect(() => {
     q()
@@ -154,15 +172,24 @@ export function HistoryView() {
           testID="history-search"
           value={input()}
           onChange={({ value }) => onInput(value)}
-          onSubmit={() => {
-            clearTimeout(timer)
-            q.set(input().trim())
-          }}
+          onSubmit={() => searchNow(input())}
           placeholder={mode() === 'tasks' ? '搜人名、原话、结论…' : '在最近的流水里找…'}
           class="w-64 rounded-md border border-input bg-background px-2.5 py-1 text-sm text-foreground"
         />
         <Segmented testID="history-mode-" options={MODES} value={mode()} onChange={(m) => mode.set(m)} />
       </Toolbar>
+      <If when={!input().trim() && recentSearches().length > 0}>
+        <View testID="history-recent" class="flex-row flex-wrap items-center gap-2 px-6 pt-3">
+          <Text class="text-xs text-muted-foreground">最近搜索</Text>
+          <Each of={[...recentSearches()]} key={(s) => s}>
+            {(s) => (
+              <Button testID={`history-recent-${s()}`} onPress={() => searchNow(s())} class="max-w-60 rounded-md border border-border px-2 py-0.5 active:bg-muted">
+                <Text class="text-xs text-foreground line-clamp-1">{s()}</Text>
+              </Button>
+            )}
+          </Each>
+        </View>
+      </If>
       <If when={mode() === 'activity'}>
         <ActivityView q={input()} />
       </If>
@@ -177,16 +204,16 @@ export function HistoryView() {
                     <Text class="px-1 pb-1 text-xs font-semibold text-muted-foreground">{d().label}</Text>
                     <ListCard>
                       <Each of={d().threads} key={(th) => th.key}>
-                        {(th) => <ThreadBlock th={th} dayKey={d().key} expanded={isOpen(d().key, th().key)} onToggle={() => toggle(d().key, th().key)} />}
+                        {(th) => <ThreadBlock th={th} dayKey={d().key} expanded={isOpen(d().key, th().key)} onToggle={() => toggle(d().key, th().key)} onOpen={() => rememberSearch(input())} />}
                       </Each>
                     </ListCard>
                   </View>
                 )}
               </Each>
               <If when={more()}>
-                <Button testID="history-more" disabled={loading()} onPress={() => void fetchPage(false)} class="self-center px-3 py-1.5 active:opacity-60 disabled:opacity-40">
+                <ActionButton testID="history-more" disabled={loading()} onPress={() => fetchPage(false)} class="self-center px-3 py-1.5 active:opacity-60 disabled:opacity-40">
                   <Text class="text-xs text-primary">{loading() ? '加载中…' : '更早的'}</Text>
-                </Button>
+                </ActionButton>
               </If>
             </If>
           </View>

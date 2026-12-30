@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { MeegleClient, MeegleError, localDay, parseMeegleOutput, withTokenGuard, type MeegleExec } from '../src/meegle/cli.js'
+import { MeegleClient, MeegleError, localDay, parseMeegleOutput, parseTechDocs, withTokenGuard, type MeegleExec } from '../src/meegle/cli.js'
 import { MeeglePoller } from '../src/meegle/poller.js'
 
 const opts = { projectKey: 'proj', host: 'meegle.example', serverNode: 'Server Development', frontendNode: 'Admin Frontend Development', storyField: 'field_abc123' }
@@ -110,6 +110,71 @@ test('排期覆盖今天的，节点已完成也列出（首尾两天都算、�
   ).scheduleGaps(now)
   expect(items.map((i) => [i.id, i.kind])).toEqual([['30', 'submitted'], ['20', 'submitted'], ['33', 'untested']])
   expect(items[0]).toMatchObject({ start: '2026-11-30', due: '2026-12-01', detail: '前端排期 11-30 ~ 12-01 · 节点已完成' })
+})
+
+test('技术文档字段：一行一个链接，说明在链接前面或单独占上一行', () => {
+  expect(parseTechDocs('服务端技术方案：https://d.example/a\nhttps://d.example/b?x=1\n')).toEqual([
+    { label: '服务端技术方案', url: 'https://d.example/a' },
+    { label: null, url: 'https://d.example/b?x=1' },
+  ])
+  expect(parseTechDocs('服务端：\nhttps://d.example/a\nH5: https://d.example/h，后端 https://d.example/c')).toEqual([
+    { label: '服务端', url: 'https://d.example/a' },
+    { label: 'H5', url: 'https://d.example/h' },
+    { label: '后端', url: 'https://d.example/c' },
+  ])
+  expect(parseTechDocs('还没写')).toEqual([])
+})
+
+test('还没开始的需求带上服务端贴的技术文档：别的端填的、已经开始的不带', async () => {
+  const own = (n: object, user: string) => ({ ...n, assignees: { owners: [{ user_key: user }] } })
+  const flow = (from: string) => [
+    own(node('Server Development', 'doing', ['2026-11-20', '2026-11-25']), 'srv'),
+    own(node('H5 Development', 'doing', null), 'h5'),
+    own(node('Admin Frontend Development', 'not_started', [from, '2026-12-05']), 'me'),
+  ]
+  const url = (n: string) => `https://d.example/${n}`
+  const text: Record<string, string> = {
+    '40': url('srv'), // 服务端负责人填的
+    '41': url('h5'), // H5 填的，没写是哪端
+    '42': `H5：${url('x')}\n服务端：${url('y')}`, // 写明了，不用查是谁填的
+    '43': url('late'), // 今天已经开始
+    '44': url('fail'), // 操作记录查不到：宁可列出来
+    '45': '',
+  }
+  const put = (id: string, by: string) => ({ operation_time: 1, operator: by, record_contents: [{ object: { object_value: 'field_doc' }, old: [], new: [text[id]] }] })
+  const base = fakeExec(Object.fromEntries(Object.keys(text).map((id) => [id, flow(id === '43' ? '2026-12-01' : '2026-12-03')])))
+  const asked: string[] = []
+  const exec: MeegleExec = async (args) => {
+    const id = args[args.indexOf('--work-item-id') + 1]
+    if (args[1] === 'list-op-records') {
+      asked.push(id)
+      if (id === '44') throw new MeegleError('rate limit', false)
+      if (id === '41') return { has_more: false, op_records: [put(id, 'h5')] }
+      // 第一页没有，翻到第二页才有
+      return args.includes('--start-from') ? { has_more: false, op_records: [put(id, 'srv')] } : { has_more: true, start_from: 'p2', op_records: [] }
+    }
+    const d = await base(args)
+    if ((args[args.indexOf('--mql') + 1] ?? '').includes('`story`'))
+      for (const r of (d as { data: { 1: ReturnType<typeof row>[] } }).data[1])
+        r.moql_field_list.push(f('field_doc', { string_value: text[String((r.moql_field_list[0].value as { long_value: number }).long_value)] }))
+    return d
+  }
+  const client = new MeegleClient(exec, { ...opts, techDocField: 'field_doc' })
+  const docs = async () => Object.fromEntries((await client.scheduleGaps(now)).map((i) => [i.id, i.techDocs]))
+  const want = {
+    '40': [{ label: null, url: url('srv') }],
+    '41': undefined,
+    '42': [{ label: '服务端', url: url('y') }],
+    '43': undefined,
+    '44': [{ label: null, url: url('fail') }],
+    '45': undefined,
+  }
+  expect(await docs()).toEqual(want)
+  expect(asked).toEqual(['40', '40', '41', '44'])
+  // 查到过的记住了，只重试没查成的
+  asked.length = 0
+  expect(await docs()).toEqual(want)
+  expect(asked).toEqual(['44'])
 })
 
 test('poller keeps the other kind when one query fails, and reports auth errors as off', async () => {

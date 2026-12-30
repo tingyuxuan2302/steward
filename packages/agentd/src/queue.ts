@@ -1,8 +1,9 @@
-import type { Task } from '@personal-agent/protocol'
+import type { QueuedFor, Task } from '@personal-agent/protocol'
 import type { Ledger } from './ledger/ledger.js'
 
 export interface TaskQueueDeps {
   ledger: Ledger
+  /** 同时跑几个任务，0 为不限 */
   maxConcurrency: number
   run: (t: Task, signal: AbortController) => Promise<Task>
   /** 某个任务结束、运行位释放之后调用（此时 counts() 已是新值）。 */
@@ -73,7 +74,7 @@ export class TaskQueue {
 
   /** 尝试启动排队中的任务；暂停解除后由外部调用。 */
   kick(): void {
-    if (!this.deps.awake) return this.drain()
+    if (!this.deps.awake || this.deps.ledger.getPaused()) return this.drain()
     if (this.checkingAwake || this.stopped || !this.pending.length) return
     this.checkingAwake = true
     void this.deps
@@ -82,14 +83,22 @@ export class TaskQueue {
       .then((ok) => {
         this.checkingAwake = false
         if (ok) this.drain()
-        else setTimeout(() => this.kick(), this.deps.awakeRetryMs ?? 5000).unref?.()
+        else {
+          if (!this.stopped) for (const t of this.pending) this.noteWait(t, 'asleep')
+          setTimeout(() => this.kick(), this.deps.awakeRetryMs ?? 5000).unref?.()
+        }
       })
   }
 
   private drain(): void {
-    if (this.stopped || this.deps.ledger.getPaused()) return
+    if (this.stopped) return
+    if (this.deps.ledger.getPaused()) {
+      for (const t of this.pending) this.noteWait(t, 'paused')
+      return
+    }
     const busyKeys = new Set([...this.running.values()].map((r) => r.task.objectKey).filter((k): k is string => k !== null))
-    for (let i = 0; i < this.pending.length && this.running.size < this.deps.maxConcurrency; ) {
+    const limit = this.deps.maxConcurrency || Infinity
+    for (let i = 0; i < this.pending.length && this.running.size < limit; ) {
       const t = this.pending[i]
       if (t.objectKey !== null && busyKeys.has(t.objectKey)) {
         i++
@@ -99,6 +108,13 @@ export class TaskQueue {
       if (t.objectKey !== null) busyKeys.add(t.objectKey)
       this.start(t)
     }
+    for (const t of this.pending) this.noteWait(t, t.objectKey !== null && busyKeys.has(t.objectKey) ? 'same_object' : 'limit')
+  }
+
+  /** 记下还在排的任务在等什么（客户端照着显示）；没变就不写，免得反复推送 */
+  private noteWait(t: Task, why: QueuedFor): void {
+    const cur = this.deps.ledger.getTask(t.id)
+    if (cur?.status === 'queued' && cur.queuedFor !== why) this.deps.ledger.updateTask(t.id, { queuedFor: why })
   }
 
   private start(t: Task): void {

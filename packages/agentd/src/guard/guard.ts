@@ -10,6 +10,7 @@ import {
   type ParsedGit,
   type Tok,
 } from "./shell.js";
+import { collectVars, resolveRefspec, type Vars } from "./vars.js";
 
 export interface GuardContext {
   paused: boolean;
@@ -35,6 +36,8 @@ export const REASONS = {
   force: "禁止 force push",
   allOrMirror: "禁止 --all / --mirror 推送",
   unresolved: "无法确定推送目标分支",
+  sourceUnclear:
+    '推送来源的变量可能为空（会删掉远端分支）或不是提交号：先 C=$(git rev-parse --verify <提交>)，再推 "${C:?}:refs/heads/<分支>"',
   switched: "推送前切换了分支或目录，请显式写出目标分支",
   noVerify: "禁止跳过 pre-push 钩子",
   hooksPath: "禁止改写 git 钩子路径",
@@ -43,9 +46,9 @@ export const REASONS = {
   slackSend: "Slack 消息只能用 reply_slack 回到当前会话",
   slackAsk:
     "要用你的身份在 Slack 发消息（不是 reply_slack 回当前会话），确认后才会发出",
-  slackPlugin:
-    "Slack 插件发出的消息会带 Claude 署名，改用 mcp__agent__send_slack_message 发（参数相同：channel_id、message、thread_ts）",
-  worktree: "worktree 由用户派活时指定，agent 不能新开、移动或删除 worktree",
+  slackAskUnbadged:
+    "要用你的身份在 Slack 发消息，这条不会带「via Claude」标志（没走 Slack 插件），确认后才会发出",
+  worktree: "agent 可以用 git worktree add 新开 worktree，但不能移动、删除 worktree，也不能用 EnterWorktree / ExitWorktree 切换",
   branchSwitch: "不能切换分支：任务的 worktree 和分支是派活时定好的",
   protectedBranch: (b: string) => `禁止推送到受保护分支 ${b}`,
 } as const;
@@ -87,7 +90,18 @@ interface ShellState {
   cwdUncertain: boolean;
   /** 同一条命令里切过分支 */
   branchSwitched: boolean;
+  /** 当前这段脚本里的变量赋值，和正在看第几条命令 */
+  vars: Vars;
+  at: number;
 }
+
+const startState = (cwd: string): ShellState => ({
+  cwd,
+  cwdUncertain: false,
+  branchSwitched: false,
+  vars: collectVars([]),
+  at: 0,
+});
 
 async function checkPush(
   git: ParsedGit,
@@ -104,21 +118,32 @@ async function checkPush(
   for (let i = 0; i < git.args.length; i++) {
     const t = git.args[i];
     const v = t.value;
-    if (t.dynamic) dynamic = true;
     if (v === "--no-verify") return deny(REASONS.noVerify);
     if (FORCE_LONG.test(v) || (/^-[a-zA-Z]+$/.test(v) && v.includes("f")))
       return deny(REASONS.force);
     if (v === "--all" || v === "--mirror" || v === "--branches")
       return deny(REASONS.allOrMirror);
     if (PUSH_OPTS_WITH_VALUE.has(v)) {
+      if (git.args[i + 1]?.dynamic) dynamic = true;
       i++;
       continue;
     }
-    if (v.startsWith("-")) continue;
+    if (v.startsWith("-")) {
+      if (t.dynamic) dynamic = true;
+      continue;
+    }
     positional.push(t);
   }
-  if (dynamic || unknownArgs) return deny(REASONS.unresolved);
-  const refspecs = positional.slice(1).map((t) => t.value);
+  if (dynamic || positional[0]?.dynamic || unknownArgs)
+    return deny(REASONS.unresolved);
+  const refspecs: string[] = [];
+  let sourceOk = true;
+  for (const t of positional.slice(1)) {
+    const r = resolveRefspec(t, st.vars, st.at);
+    if (!r.specs) return deny(REASONS.unresolved);
+    refspecs.push(...r.specs);
+    if (!r.sourceOk) sourceOk = false;
+  }
   if (refspecs.some((r) => r.startsWith("+"))) return deny(REASONS.force);
 
   let cwd = st.cwd;
@@ -154,7 +179,7 @@ async function checkPush(
     if (ctx.protectedBranches.some((p) => matchesBranch(target, p)))
       return deny(REASONS.protectedBranch(target));
   }
-  return ALLOW;
+  return sourceOk ? ALLOW : deny(REASONS.sourceUnclear);
 }
 
 const CHECKOUT_SWITCH_OPTS = /^(-[bB]|--orphan|--detach|-d)$|^-[a-zA-Z]*[bB]/;
@@ -218,7 +243,14 @@ async function evalWords(
 
   const inner = unwrap(words);
   if (inner?.kind === "script")
-    return evalScript(inner.script, ctx, st, depth + 1);
+    // 双引号里的变量由外层先展开，里层看到的赋值不作数
+    return evalScript(
+      inner.script,
+      ctx,
+      st,
+      depth + 1,
+      words.some((t) => t.dynamic),
+    );
   if (inner?.kind === "xargs")
     return evalWords(inner.words, assigns, true, ctx, st, depth);
 
@@ -238,7 +270,8 @@ async function evalWords(
   ];
   if (git.sub === "worktree") {
     const op = git.args.find((t) => !t.value.startsWith("-"));
-    if (!op || op.dynamic || ["add", "remove", "move"].includes(op.value))
+    // add 放行：只多一个目录，不动已有的；remove / move 会弄没别的任务正在用的目录
+    if (!op || op.dynamic || ["remove", "move"].includes(op.value))
       return deny(REASONS.worktree);
     return ALLOW;
   }
@@ -257,9 +290,14 @@ async function evalScript(
   ctx: GuardContext,
   st: ShellState,
   depth: number,
+  opaqueVars = false,
 ): Promise<GuardDecision> {
   if (depth > 5) return deny(REASONS.unresolved);
-  for (const seg of lex(script)) {
+  const segs = lex(script);
+  const vars = collectVars(segs, opaqueVars);
+  for (const [at, seg] of segs.entries()) {
+    st.vars = vars;
+    st.at = at;
     const { assigns, words } = simplify(seg.tokens);
     const d = await evalWords(words, assigns, false, ctx, st, depth);
     if (!d.allow) return d;
@@ -276,15 +314,13 @@ export async function evaluate(
   if (ctx.paused && c.external) return deny(REASONS.paused);
   // Slack 只允许通过我们自己的 reply_slack 发，目标由任务决定
   // 你在终端前（交互式 claude）就弹确认框，你点头才发；SDK 无人值守跑的没人能问，一律拒
-  const slackWrite = (): GuardDecision =>
+  const slackWrite = (ask: string = REASONS.slackAsk): GuardDecision =>
     ctx.canAsk
-      ? { allow: true, ask: REASONS.slackAsk }
+      ? { allow: true, ask }
       : deny(REASONS.slackSend);
-  // 插件的发消息会自动加「Sent using @Claude」：拦下，让它换我们自己的工具发
-  if (/^mcp__.*slack.*__slack_(send|schedule)_message$/.test(tool))
-    return deny(REASONS.slackPlugin);
+  // 默认走 Slack 插件（Slack 会标「via Claude」）；这个工具是插件用不了时的备用，确认框里说明不带标志
   if (tool === "mcp__agent__send_slack_message")
-    return ctx.paused ? deny(REASONS.paused) : slackWrite();
+    return ctx.paused ? deny(REASONS.paused) : slackWrite(REASONS.slackAskUnbadged);
   if (
     c.external &&
     /slack/i.test(tool) &&
@@ -301,7 +337,7 @@ export async function evaluate(
     const rest = await evalScript(
       String((input as { command?: unknown })?.command ?? ""),
       ctx,
-      { cwd: ctx.cwd, cwdUncertain: false, branchSwitched: false },
+      startState(ctx.cwd),
       0,
     );
     return rest.allow ? d : rest;
@@ -310,7 +346,7 @@ export async function evaluate(
   return evalScript(
     command,
     ctx,
-    { cwd: ctx.cwd, cwdUncertain: false, branchSwitched: false },
+    startState(ctx.cwd),
     0,
   );
 }

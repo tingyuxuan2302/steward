@@ -28,7 +28,7 @@ test('tasks cut off by a restart are resumed in the same claude session', () => 
   expect(r.resumed.map((t) => t.id).sort()).toEqual([a.id, q.id].sort())
   expect(ledger.getTask(a.id)).toMatchObject({ status: 'queued', resumePrompt: RESUME_NOTE })
   expect(ledger.getTask(q.id)).toMatchObject({ status: 'queued', resumePrompt: null })
-  expect(readState(file)).toEqual({ interrupted: [], attempts: { [a.id]: 1 }, idle: [] })
+  expect(readState(file)).toEqual({ interrupted: [], attempts: {}, idle: [] })
 })
 
 test('重启时还没送到会话的话（resumePrompt）跟在续跑说明后面，不被覆盖', () => {
@@ -56,6 +56,20 @@ test('a crash (no recovery file) still resumes what was running', () => {
   const a = ledger.createTask({ source: 'adhoc', prompt: 'a', cwd: '/tmp' })
   ledger.updateTask(a.id, { status: 'running', sessionId: 's1' })
   expect(recoverTasks(ledger, file).resumed.map((t) => t.id)).toEqual([a.id])
+})
+
+test('正常重启多少次都接着跑，不占崩溃次数', () => {
+  const a = ledger.createTask({ source: 'adhoc', prompt: 'a', cwd: '/tmp' })
+  ledger.updateTask(a.id, { sessionId: 's1' })
+  for (let i = 0; i < 8; i++) {
+    ledger.updateTask(a.id, { status: 'failed', error: INTERRUPTED_ERROR })
+    rememberInterrupted(file, [a.id])
+    expect(recoverTasks(ledger, file).resumed.map((t) => t.id)).toEqual([a.id])
+  }
+  // 之后崩了一次：从 1 开始数
+  ledger.updateTask(a.id, { status: 'running' })
+  recoverTasks(ledger, file)
+  expect(readState(file).attempts).toEqual({ [a.id]: 1 })
 })
 
 test('a task interrupted too many times in a row is given up', async () => {

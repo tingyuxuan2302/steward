@@ -40,8 +40,8 @@ function payloadOf(output: unknown): Record<string, unknown> | null {
 
 const str = (v: unknown) => (typeof v === "string" && v ? v : null);
 
-/** 这次工具调用是不是发出了一条私信；是就返回发到哪 */
-export function sentDm(
+/** 这次工具调用是不是发出了一条 Slack 消息（私信或频道）；是就返回发到哪 */
+export function sentMessage(
   tool: string,
   input: unknown,
   output: unknown,
@@ -57,9 +57,19 @@ export function sentDm(
     str(ctx?.message_ts) ??
     str(ctx?.ts) ??
     (fromLink ? `${fromLink[2]}.${fromLink[3]}` : null);
-  if (!channel || !ts || !channel.startsWith("D")) return null;
+  if (!channel || !ts) return null;
   const threadTs = str((input as Record<string, unknown> | null)?.thread_ts);
   return { channel, ts, threadTs };
+}
+
+/** 同上，只认私信 */
+export function sentDm(
+  tool: string,
+  input: unknown,
+  output: unknown,
+): SentDm | null {
+  const sent = sentMessage(tool, input, output);
+  return sent?.channel.startsWith("D") ? sent : null;
 }
 
 /** 等待挂在哪个会话上（与 router 的 slackObjectKey 一致：私信顶层整个私信算一个，线程按线程） */

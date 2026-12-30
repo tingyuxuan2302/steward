@@ -8,14 +8,16 @@ import { RESUME_FORM_NOTE, RESUME_NOTE } from "./notes.js";
 /** 续跑时打进会话的话：上一步可能做了一半 */
 export { RESUME_NOTE };
 
-/** 同一个任务连续被重启打断这么多次就不再续跑：防止某个任务一跑就把 agentd 弄崩、无限循环 */
+/** agentd 连续崩溃（没走正常退出）打断同一个任务这么多次就不再续跑：防止某个任务一跑就把 agentd 弄崩、无限循环 */
 export const MAX_RESUMES = 5;
 
 interface State {
   /** 上次正常退出时被打断的任务 */
   interrupted: string[];
-  /** 每个任务连续续跑了几次；某次重启时它不在续跑之列就清零 */
+  /** 每个任务连续因为崩溃续跑了几次；正常重启、关机，或某次重启时它不在续跑之列就清零 */
   attempts: Record<string, number>;
+  /** 上次是正常退出的（重启、关机），不是崩了；启动时清掉 */
+  clean?: boolean;
   /** 上次退出时开着、在等你接着说话的任务终端：重启后重新打开 */
   idle: string[];
 }
@@ -28,6 +30,7 @@ export function readState(file: string): State {
       interrupted: Array.isArray(raw.interrupted) ? raw.interrupted : [],
       attempts: raw.attempts ?? {},
       idle: Array.isArray(raw.idle) ? raw.idle : [],
+      ...(raw.clean === true ? { clean: true } : {}),
     };
   } catch {
     return { interrupted: [], attempts: {}, idle: [] };
@@ -55,6 +58,8 @@ export function recoverTasks(
     resume: (t) => {
       // 还没开跑的排队任务不算被打断，照常排队
       if (t.status === "queued") return true;
+      // 正常重启、关机不怪任务，重启多少次都接着跑
+      if (prev.clean) return true;
       if ((prev.attempts[t.id] ?? 0) >= max) {
         gaveUp.push(t);
         return false;
@@ -79,7 +84,7 @@ export function rememberInterrupted(
   ids: string[],
   idle: string[] = [],
 ): void {
-  writeState(file, { ...readState(file), interrupted: ids, idle });
+  writeState(file, { ...readState(file), interrupted: ids, idle, clean: true });
 }
 
 /** 重新打开空闲终端时写进终端的说明 */

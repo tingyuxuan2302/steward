@@ -19,6 +19,11 @@ import {
   workspaceLabel,
 } from "../format";
 import { go, type PageRoute } from "../nav";
+import {
+  createSearchRecorder,
+  recentSearches,
+  rememberSearch,
+} from "../recentSearches";
 import { decisions, mainTaskOf, meegleItems, sidebarGroups, tasks, todos } from "../store";
 import { pickTask } from "./WorktreeTabs";
 
@@ -32,7 +37,13 @@ export const SEARCH_KEY = "mod+k";
 /** 每类最多列几条，免得一类刷满整屏 */
 const PER_GROUP = 6;
 
-type Hit = { item: CommandItem; sub: string | null; run: () => void };
+type Hit = {
+  item: CommandItem;
+  sub: string | null;
+  run: () => void;
+  /** 选中后不关框：最近搜索是把词填回去接着搜 */
+  stay?: boolean;
+};
 
 const PAGES: { name: PageRoute["name"]; label: string; keywords: string[] }[] =
   [
@@ -97,7 +108,11 @@ export function GlobalSearch() {
   const loading = signal(false);
   let seq = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  cleanup(() => clearTimeout(timer));
+  const recorder = createSearchRecorder();
+  cleanup(() => {
+    clearTimeout(timer);
+    recorder.stop();
+  });
 
   // ⌘K 在哪都能打开；已开着再按一次关掉
   keymap.bind(SEARCH_KEY, () => searchOpen.set(!untracked(searchOpen)), {
@@ -106,7 +121,7 @@ export function GlobalSearch() {
 
   // 每次打开都从空白开始
   effect(() => {
-    if (!searchOpen()) return;
+    if (!searchOpen()) return recorder.stop();
     untracked(() => {
       query.set("");
       remote.set([]);
@@ -143,6 +158,16 @@ export function GlobalSearch() {
     const q = query().trim();
     const out: Hit[] = [];
     const push = (list: Hit[]) => out.push(...list.slice(0, PER_GROUP));
+
+    if (!q)
+      push(
+        recentSearches().map((s) => ({
+          item: { id: `recent:${s}`, label: s, group: "最近搜索" },
+          sub: null,
+          stay: true,
+          run: () => query.set(s),
+        })),
+      );
 
     push(
       PAGES.filter((p) => !q || matches(q, p.label, ...p.keywords)).map(
@@ -244,7 +269,8 @@ export function GlobalSearch() {
 
     push(
       sidebarGroups()
-        .filter((g) => matches(q, g.title, g.repo, g.path, g.branch))
+        // 全局任务不是 worktree，由下面的会话那段搜
+        .filter((g) => (g.path || g.storyId) && matches(q, g.title, g.repo, g.path, g.branch))
         .map((g) => {
           const t = pickTask(g);
           return {
@@ -304,7 +330,10 @@ export function GlobalSearch() {
         items={hits().map((h) => h.item)}
         filterable={false}
         query={query()}
-        onQueryChange={(e) => query.set(e.query)}
+        onQueryChange={(e) => {
+          query.set(e.query);
+          recorder.typing(e.query);
+        }}
         autoFocus
         loading={loading()}
         placeholder="搜会话、待办、待你决定、Meegle、worktree…"
@@ -351,7 +380,10 @@ export function GlobalSearch() {
         }}
         onSelect={({ id }) => {
           const h = byId().get(id);
-          close();
+          if (!h?.stay) {
+            rememberSearch(query());
+            close();
+          }
           h?.run();
         }}
         onCancel={close}

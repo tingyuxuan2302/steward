@@ -1,9 +1,16 @@
-import type { Decision, SlackInboxItem, Task, Todo } from "../../protocol/src/index";
-import { idsOfTask, idsOfTodo, type TodoGroup } from "./todoGroups";
+import type { Decision, ReplyTarget, SlackInboxItem, Task, Todo } from "../../protocol/src/index";
+import {
+  featureWorktreeOf,
+  idsOfTask,
+  idsOfTodo,
+  originOfTodo,
+  threadKeyOf,
+  type TodoGroup,
+} from "./todoGroups";
 
 /**
  * 「待你处理」按事项列：同一件事的回话卡片、终端确认、待办、在等的回复、正在跑的任务合成一件，
- * 一件事只占一行。事项之间靠任务、派活链、Meegle 需求号、Slack 线程连起来。
+ * 一件事只占一行。事项之间靠任务、派活链、Meegle 需求号、功能 worktree、Slack 线程连起来，和侧边栏归成一行的口径一致。
  */
 export type ThingItem =
   | { kind: "decision"; d: Decision }
@@ -12,7 +19,10 @@ export type ThingItem =
   | { kind: "following"; d: Decision }
   /** 这一轮做完了，等你确认完成 */
   | { kind: "review"; t: Task }
+  /** 自动在处理的 Slack 消息 */
   | { kind: "working"; t: Task }
+  /** 你开的对话正在跑（没挂在待办、决定上的） */
+  | { kind: "running"; t: Task }
   /** 同一件事几个任务都在等别人：合成一项 */
   | { kind: "waiting"; ts: Task[] }
   | { kind: "inbox"; i: SlackInboxItem };
@@ -59,6 +69,7 @@ const NEED_OF: Record<ThingItem["kind"], Need> = {
   following: "following",
   review: "review",
   working: "working",
+  running: "following",
   inbox: "inbox",
   waiting: "waiting",
 };
@@ -67,17 +78,57 @@ export const todosAllDone = (g: TodoGroup) =>
   g.todos.every((t) => t.work?.status === "done");
 export const needOf = (i: ThingItem): Need => {
   if (i.kind === "todo" && todosAllDone(i.g)) return "review";
-  return itemInProgress(i) ? "following" : NEED_OF[i.kind];
+  return i.kind === "todo" && itemInProgress(i) ? "following" : NEED_OF[i.kind];
 };
 
 /** 这一项它正在做、现在不用你动手：待办跟着执行状态走，停下来再回到「要你动手」 */
 export const itemInProgress = (i: ThingItem) =>
   i.kind === "following" ||
-  (i.kind === "todo" && !todoToDo(i.g) && i.g.todos.some(isTodoRunning));
+  i.kind === "running" ||
+  i.kind === "working" ||
+  (i.kind === "todo" && i.g.todos.some(isTodoRunning));
+
+/** 这一项里正在跑的是哪几个对话 */
+export const runningTaskIds = (i: ThingItem): string[] => {
+  switch (i.kind) {
+    case "following":
+      return [workerOf(i.d)];
+    case "running":
+    case "working":
+      return [i.t.id];
+    case "todo":
+      return i.g.todos.flatMap((t) =>
+        t.work && isTodoRunning(t) ? [t.work.taskId] : [],
+      );
+    default:
+      return [];
+  }
+};
+
+/**
+ * 行上只写打头那项；它停着等你时，这件事里另外还有几个对话在跑（同一个对话只算一次）。
+ * 打头那项自己就在跑的，行上已经写着「它在做」，算 0。
+ */
+export const othersRunning = (t: Pick<Thing, "items">): number =>
+  itemInProgress(t.items[0])
+    ? 0
+    : new Set(t.items.flatMap(runningTaskIds)).size;
+
+/**
+ * 一件事现在要你做什么：要你回话、确认的最优先（它停着等你）；其次只要有一个对话还在跑，整件事就算「它在做」，
+ * 留给你的待办、做完的结果等它停下再看——它可能正在改同一份代码；都停了才按最急的那项算。
+ * 只有自动处理的 Slack 消息、没有别的要你管的，仍折在「在处理 Slack 消息」里
+ */
+function needOfThing(items: ThingItem[]): Need {
+  const needs = items.map(needOf);
+  const top = NEED_ORDER.find((n) => needs.includes(n))!;
+  if (top === "reply" || top === "confirm") return top;
+  return needsYou(top) && items.some(itemInProgress) ? "following" : top;
+}
 
 export interface Thing {
   key: string;
-  /** 按急迫程度排好，第一项决定这件事要你做什么 */
+  /** 按急迫程度排好；它在做的事，正在跑的那项打头 */
   items: ThingItem[];
   need: Need;
   meegleIds: string[];
@@ -99,41 +150,66 @@ export const itemId = (i: ThingItem): string => {
   }
 };
 
+/**
+ * 停着等你回话 / 确认的事里，另外还在跑的那几项：单独成一行列进「它在做」，
+ * 不然只看「它在做」会以为没有对话在跑。没有就是 null（整件事已经在「它在做」里的也不拆）
+ */
+export function runningPart(t: Thing): Thing | null {
+  if (!needsYou(t.need)) return null;
+  const items = t.items.filter(itemInProgress);
+  return items.length
+    ? { ...t, key: itemId(items[0]), items, need: "following" }
+    : null;
+}
+
 /** Slack 线程级的会话键才拿来连（整段私信 slack:D1 什么话题都有，不连） */
 const THREAD_KEY = /^slack:[A-Z0-9]+:\d+\.\d+$/;
 
 function keysOfTask(id: string, taskOf: (id: string) => Task | undefined) {
   const t = taskOf(id);
+  const worktree = featureWorktreeOf(t);
   return [
     `task:${id}`,
     ...idsOfTask(t).map((m) => `meegle:${m}`),
+    ...(worktree ? [`worktree:${worktree}`] : []),
     ...(t?.objectKey && THREAD_KEY.test(t.objectKey) ? [t.objectKey] : []),
   ];
 }
 
+const threadKeys = (r: ReplyTarget | null | undefined) => {
+  const k = threadKeyOf(r);
+  return k ? [k] : [];
+};
+
 function keysOf(i: ThingItem, taskOf: (id: string) => Task | undefined) {
   switch (i.kind) {
     case "decision":
-      return keysOfTask(i.d.taskId, taskOf);
+      return [...keysOfTask(i.d.taskId, taskOf), ...threadKeys(i.d.replyTarget)];
     case "following":
       return [
         ...new Set([
           ...keysOfTask(i.d.taskId, taskOf),
           ...keysOfTask(workerOf(i.d), taskOf),
+          ...threadKeys(i.d.replyTarget),
         ]),
       ];
     case "confirm":
     case "working":
+    case "running":
     case "review":
       return keysOfTask(i.t.id, taskOf);
     case "waiting":
       return i.ts.flatMap((t) => keysOfTask(t.id, taskOf));
     case "todo":
-      return i.g.todos.flatMap((t) => [
-        ...(t.taskId ? keysOfTask(t.taskId, taskOf) : []),
-        ...(t.work ? keysOfTask(t.work.taskId, taskOf) : []),
-        ...idsOfTodo(t, taskOf).map((m) => `meegle:${m}`),
-      ]);
+      return i.g.todos.flatMap((t) => {
+        const origin = originOfTodo(t, taskOf);
+        return [
+          ...(origin ? keysOfTask(origin, taskOf) : []),
+          ...(t.work ? keysOfTask(t.work.taskId, taskOf) : []),
+          ...idsOfTodo(t, taskOf).map((m) => `meegle:${m}`),
+          ...threadKeys(t.replyTarget),
+        ];
+      });
     case "inbox":
       return [];
   }
@@ -164,6 +240,10 @@ export function groupThings(
   return [...groups.values()]
     .map((idx) => {
       const list = idx.map((i) => items[i]).sort((a, b) => rank(a) - rank(b));
+      const need = needOfThing(list);
+      // 它在做：正在跑的那项打头，行上写的、转圈的都是它
+      if (need === "following")
+        list.sort((a, b) => Number(itemInProgress(b)) - Number(itemInProgress(a)));
       const meegleIds = [
         ...new Set(
           idx
@@ -175,7 +255,7 @@ export function groupThings(
       return {
         key: itemId(items[idx[0]]),
         items: list,
-        need: needOf(list[0]),
+        need,
         meegleIds,
       };
     })

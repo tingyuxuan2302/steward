@@ -1,9 +1,13 @@
 import type { JSX } from 'nsh'
-import { Text, View, cleanup, createMotion } from 'nsh'
+import { Text, View } from 'nsh'
 import { Checkbox, Tooltip } from 'nsh/base'
 import { Icon } from './Icon'
 import type { TaskStatus } from '../../../protocol/src/index'
 import { ListCard } from './Chrome'
+import { Spinner } from './Spinner'
+import { decisions, tasks } from '../store'
+import { waitingBackground } from '../format'
+import { shownStatus } from './WorktreeTabs'
 
 // 今日 TODO、Meegle 需求两页共用的行内小件
 
@@ -79,12 +83,59 @@ export function workState(w: { status: TaskStatus } | null): { kind: WorkKind; t
   return w.status === 'cancelled' ? { kind: 'cancelled', text: '已取消' } : { kind: 'failed', text: '执行失败' }
 }
 
-/** 转圈：在做的时候一直转；class 换尺寸和颜色 */
-export function Spinner(props: { class?: string; testID?: string } = {}) {
-  const m = createMotion()
-  void m.play('spin', { duration: 900 })
-  cleanup(() => m.stop())
-  return <View testID={props.testID} style={m.style} class={`rounded-full ${props.class ?? 'h-3.5 w-3.5 border-2 border-primary/20 border-t-primary'}`} />
+/**
+ * 它在做的图标：真在干活就转圈；这几个对话都只是在等后台活（监听、后台命令）回来的，换成沙漏，
+ * 悬停说清在等什么——不然会以为还没做完。只要有一个停在弹窗、决定卡片上等你，就换成橙色 ⚠：你不去点它不会往下走。
+ */
+export function BusyIcon(props: { taskIds: () => string[]; testID?: string }) {
+  const waiting = (): string | null => {
+    const running = props.taskIds().map((id) => tasks().get(id))
+    return running.length > 0 && running.every((t) => !!t && waitingBackground(t))
+      ? [...new Set(running.map((t) => t!.waitingBackground!))].join('、')
+      : null
+  }
+  const asking = () =>
+    props.taskIds().some((id) => {
+      const t = tasks().get(id)
+      if (!t || shownStatus(t) !== 'waiting_decision') return false
+      // 刚答完卡片、任务的推送还没到：状态还停在等你决定，但已经没有卡片要答了，照常转圈
+      return t.status !== 'waiting_decision' || decisions().some((d) => d.taskId === t.id)
+    })
+  return (
+    <View class="h-3.5 w-3.5 shrink-0 items-center justify-center">
+      <If when={asking()}>
+        <View
+          testID={props.testID ? `${props.testID}-asking` : undefined}
+          accessibilityLabel="停下来等你确认，点进任务处理"
+          tooltip={
+            <Tooltip class="max-w-80 rounded-md border border-border bg-popover px-2 py-1 shadow-md">
+              <Text class="text-xs text-popover-foreground">停下来等你确认，点进任务处理</Text>
+            </Tooltip>
+          }
+        >
+          <Icon name="triangle-alert" color="warning" size={14} strokeWidth={2.5} />
+        </View>
+      </If>
+      <If when={!asking() && !waiting()}>
+        <Spinner testID={props.testID ? `${props.testID}-spin` : undefined} />
+      </If>
+      <If when={asking() ? null : waiting()}>
+        {(what) => (
+          <View
+            testID={props.testID ? `${props.testID}-waiting` : undefined}
+            accessibilityLabel={`等后台：${what()}`}
+            tooltip={
+              <Tooltip class="max-w-80 rounded-md border border-border bg-popover px-2 py-1 shadow-md">
+                <Text class="text-xs text-popover-foreground">{`等后台：${what()}`}</Text>
+              </Tooltip>
+            }
+          >
+            <Icon name="hourglass" color="muted-foreground" size={14} strokeWidth={2} />
+          </View>
+        )}
+      </If>
+    </View>
+  )
 }
 
 /** 圆形徽标里放一个符号：✓ / ! / × / – */
@@ -104,7 +155,7 @@ const BADGE: Partial<Record<WorkKind, { glyph: string; class: string }>> = {
 }
 
 /** 待办行右侧的状态图标；悬停显示文字说明 */
-export function WorkIcon(props: { work: () => { status: TaskStatus } | null; testID: string }) {
+export function WorkIcon(props: { work: () => { taskId: string; status: TaskStatus } | null; testID: string }) {
   const st = () => workState(props.work())
   return (
     <View
@@ -121,7 +172,7 @@ export function WorkIcon(props: { work: () => { status: TaskStatus } | null; tes
           </If>
         }
       >
-        <Spinner />
+        <BusyIcon taskIds={() => [props.work()?.taskId ?? '']} testID={props.testID} />
       </If>
     </View>
   )

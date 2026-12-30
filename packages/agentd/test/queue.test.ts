@@ -48,6 +48,51 @@ test('never exceeds maxConcurrency', async () => {
   expect(g.peak()).toBe(2)
 })
 
+test('maxConcurrency 为 0 时不限；运行中改成 0，排队的立刻全部开跑', async () => {
+  const g = gatedRun()
+  const q = new TaskQueue({ ledger, maxConcurrency: 1, run: g.run })
+  const all = Array.from({ length: 20 }, (_, i) => `t${i}`)
+  for (const p of all) q.enqueue(mk(p))
+  await tick()
+  expect(g.started).toEqual(['t0'])
+  q.setMaxConcurrency(0)
+  await tick()
+  expect(g.started).toEqual(all)
+  expect(q.counts()).toEqual({ running: 20, queued: 0 })
+})
+
+test('还在排的任务记下在等什么，情况变了跟着改，开跑后清空', async () => {
+  const g = gatedRun()
+  // 真实 runner 一开跑就标成执行中
+  const run = (t: Task) => (ledger.updateTask(t.id, { status: 'running' }), g.run(t))
+  let awake = true
+  const q = new TaskQueue({ ledger, maxConcurrency: 2, run, awake: async () => awake, awakeRetryMs: 5 })
+  const settle = () => new Promise((r) => setTimeout(r, 20))
+  const [a, b, c, d] = [mk('a', 'slack:1'), mk('b', 'slack:1'), mk('c'), mk('d')]
+  for (const t of [a, b, c, d]) q.enqueue(t)
+  await settle()
+  const why = (t: Task) => ledger.getTask(t.id)!.queuedFor
+  expect(g.started).toEqual(['a', 'c'])
+  expect([a, b, c, d].map(why)).toEqual([null, 'same_object', null, 'limit'])
+  ledger.setPaused(true)
+  q.kick()
+  expect([b, d].map(why)).toEqual(['paused', 'paused'])
+  awake = false
+  ledger.setPaused(false)
+  q.kick()
+  await settle()
+  expect([b, d].map(why)).toEqual(['asleep', 'asleep'])
+  awake = true
+  q.setMaxConcurrency(0)
+  await settle()
+  expect(g.started).toEqual(['a', 'c', 'd'])
+  expect([b, d].map(why)).toEqual(['same_object', null])
+  g.release('a')
+  await settle()
+  expect(why(b)).toBeNull()
+  expect(ledger.getTask(b.id)!.status).toBe('running')
+})
+
 test('same objectKey runs serially', async () => {
   const g = gatedRun()
   const q = new TaskQueue({ ledger, maxConcurrency: 2, run: g.run })

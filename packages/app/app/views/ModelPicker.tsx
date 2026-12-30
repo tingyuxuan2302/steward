@@ -4,6 +4,7 @@ import { MODEL_OPTIONS, type Task } from "../../../protocol/src/index";
 import { getApi } from "../boot";
 import { state, tasks } from "../store";
 import { Icon } from "./Icon";
+import { Spinner } from "./Spinner";
 
 /** 模型 id 的简称：清单里的用其 label；已移出清单的旧版本按 id 推出（claude-opus-5-5 → Opus 5.5），其余原样显示 */
 export function modelLabel(id: string): string {
@@ -24,24 +25,67 @@ const APPLIED_TEXT = {
   restarted: "已用新模型重起 claude，会话接着用",
 } as const;
 
-/** 任务详情里显示用的哪个模型，可切换 */
-export function ModelPicker(props: { t: () => Task }) {
-  const busy = signal(false);
-  const notice = signal<{ text: string; error: boolean } | null>(null);
-  const current = () => taskModel(props.t());
+/** 「模型」下拉：任务详情和新对话共用 */
+export function ModelSelect(props: {
+  current: () => string | null;
+  onPick: (model: string) => void;
+  testID: string;
+  disabled?: () => boolean;
+  /** 正在切换：箭头换成转圈 */
+  loading?: () => boolean;
+}) {
   const items = computed<SelectItem[]>(() => {
     const list: SelectItem[] = MODEL_OPTIONS.map((m) => ({
       value: m.id,
       title: `${m.label}  ${m.id}`,
     }));
-    const c = current();
+    const c = props.current();
     // 剧本或终端里自己换的、不在常用列表里的模型，也留在下拉里能看见
     if (c && !MODEL_OPTIONS.some((m) => m.id === c))
       list.unshift({ value: c, title: c });
     return list;
   });
-  const pick = (model: string | null) => {
-    if (!model || model === current()) return;
+  return (
+    <View class="flex-row items-center gap-2">
+      <Text class="text-xs text-muted-foreground">模型</Text>
+      <Select
+        items={items()}
+        value={props.current() ?? undefined}
+        onChange={({ value }) => {
+          if (value && value !== props.current()) props.onPick(value);
+        }}
+        accessibilityLabel="任务用的 Claude 模型"
+        disabled={props.disabled?.() ?? false}
+        // 在输入框下面、贴着窗口底边：往上弹，不盖住这一行也不伸出窗口
+        placement="top"
+        cover={false}
+        offset={4}
+        trigger={
+          <View
+            testID={props.testID}
+            class="flex-row items-center gap-1.5 rounded-md bg-control px-2 py-0.5 active:opacity-70"
+          >
+            <Text class="text-xs font-medium text-foreground">
+              {props.current() ? modelLabel(props.current()!) : "未知"}
+            </Text>
+            <If when={props.loading?.()} else={<Icon name="chevrons-up-down" size={11} strokeWidth={2.5} />}>
+              <Spinner class="h-3 w-3 border-2 border-foreground/20 border-t-foreground" />
+            </If>
+          </View>
+        }
+        popupClass="w-72 rounded-lg border border-border bg-popover p-1 shadow-lg"
+        itemClass="rounded px-2 py-1.5 text-sm text-popover-foreground focus:bg-primary focus:text-primary-foreground selected:font-semibold"
+      />
+    </View>
+  );
+}
+
+/** 任务详情里显示用的哪个模型，可切换 */
+export function ModelPicker(props: { t: () => Task }) {
+  const busy = signal(false);
+  const notice = signal<{ text: string; error: boolean } | null>(null);
+  const current = () => taskModel(props.t());
+  const pick = (model: string) => {
     busy.set(true);
     notice.set(null);
     getApi()
@@ -60,31 +104,7 @@ export function ModelPicker(props: { t: () => Task }) {
   };
   return (
     <View class="flex-row items-center gap-2">
-      <Text class="text-xs text-muted-foreground">模型</Text>
-      <Select
-        items={items()}
-        value={current() ?? undefined}
-        onChange={({ value }) => pick(value)}
-        accessibilityLabel="任务用的 Claude 模型"
-        disabled={busy()}
-        // 在输入框下面、贴着窗口底边：往上弹，不盖住这一行也不伸出窗口
-        placement="top"
-        cover={false}
-        offset={4}
-        trigger={
-          <View
-            testID="task-model"
-            class="flex-row items-center gap-1.5 rounded-md bg-control px-2 py-0.5 active:opacity-70"
-          >
-            <Text class="text-xs font-medium text-foreground">
-              {current() ? modelLabel(current()!) : "未知"}
-            </Text>
-            <Icon name="chevrons-up-down" size={11} strokeWidth={2.5} />
-          </View>
-        }
-        popupClass="w-72 rounded-lg border border-border bg-popover p-1 shadow-lg"
-        itemClass="rounded px-2 py-1.5 text-sm text-popover-foreground focus:bg-primary focus:text-primary-foreground selected:font-semibold"
-      />
+      <ModelSelect testID="task-model" current={current} onPick={pick} disabled={busy} loading={busy} />
       <If when={notice()}>
         {(n) => (
           <Text

@@ -410,6 +410,57 @@ test("settings page switches palette and appearance", async () => {
   await app.press("id:appearance-system");
 });
 
+/** 120×60 的三色竖条（红、绿、蓝） */
+const AVATAR_PNG = "iVBORw0KGgoAAAANSUhEUgAAAHgAAAA8CAIAAAAiz+n/AAAAhElEQVR42u3QQQ0AMAgEMISdEnROEzomAx5NqqA1yYq83tGzokSLFi1atGjRokWLFi1atGjRokWLFi1atGjRokWLFi1atGjRokWLFi1atGjRokWLFi1atGjRokWLFi1atGjRokWLFi1atGjRokWLFi1atGjRokWLFi1atGjRokWLvhX9AXEu07tsPEGsAAAAAElFTkSuQmCC";
+const avatarFile = () => ({ name: "me.png", type: "image/png", data: Uint8Array.from(atob(AVATAR_PNG), (c) => c.charCodeAt(0)) });
+
+test("your avatar can be uploaded in settings, shows next to what you said, and can be reset", async () => {
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      ...withTerminal(true),
+      [`GET ${B}/tasks/t1`]: { body: { ...detail, terminal: { alive: true }, transcriptTotal: 1 } },
+      [`GET ${B}/tasks/t1/transcript*`]: {
+        body: { total: 1, entries: [{ seq: 0, at: "2026-11-26T10:00:00.000Z", message: { type: "user", message: { content: "你好" } } }] },
+      },
+    }),
+    width: 1200,
+    height: 800,
+  });
+  await app.press("id:nav-settings");
+  await app.waitFor("id:settings-avatar");
+  expect(app.shows("id:avatar-reset")).toBe(false);
+  // 取消选图：什么都不变，也不报错
+  app.onPick(() => null);
+  await app.press("id:avatar-upload");
+  expect(app.shows("id:settings-avatar-image")).toBe(false);
+  expect(app.shows("id:avatar-error")).toBe(false);
+  app.onPick(() => [avatarFile()]);
+  await app.press("id:avatar-upload");
+  await app.waitFor("id:settings-avatar-image");
+  expect(app.picks().at(-1)?.kind).toBe("images");
+  expect(app.picks().at(-1)?.maxDimension).toBe(512);
+  expect(app.storage()["profile.avatar"]).toBe(`data:image/png;base64,${AVATAR_PNG}`);
+  await openT1(app);
+  await app.waitFor("id:chat-avatar-user-0-0-image");
+  await app.press("id:nav-settings");
+  await app.press("id:avatar-reset");
+  await app.waitUntil(() => !app.shows("id:settings-avatar-image"));
+  expect(app.storage()["profile.avatar"]).toBe(undefined);
+  expect(app.shows("id:avatar-reset")).toBe(false);
+});
+
+test("the uploaded avatar is still there after a restart", async () => {
+  const app = await open("../AppHarness.tsx", {
+    network: routes(),
+    storage: { "profile.avatar": `data:image/png;base64,${AVATAR_PNG}` },
+    width: 1200,
+    height: 800,
+  });
+  await app.press("id:nav-settings");
+  await app.waitFor("id:settings-avatar-image");
+  await app.waitFor("id:avatar-reset");
+});
+
 test("sidebar right edge drags to resize, clamped to a min width", async () => {
   const app = await open("../AppHarness.tsx", {
     network: routes(),
@@ -592,6 +643,82 @@ test("worktrees stay in the sidebar without tasks; closing the last chat keeps t
   await app.press("id:wt-tab-close-w1");
   await app.waitFor("text:在 /w/fe-wt/feat-a 里开一个新的 claude");
   expect(app.shows("id:side-group-/w/fe-wt/feat-a")).toBe(true);
+});
+
+test("opening a conversation expands its project and scrolls its worktree into view", async () => {
+  const at = (i: number) => new Date(Date.UTC(2026, 10, 20, 10, 60 - i)).toISOString();
+  const wt = (i: number) => ({
+    ...task,
+    id: `w${i}`,
+    prompt: `对话 ${i}`,
+    summary: null,
+    createdAt: at(i),
+    workspace: {
+      path: `/w/fe-wt/b${i}`,
+      repo: "fe",
+      repoPath: "/w/fe",
+      branch: `b${i}`,
+      exists: true,
+    },
+  });
+  const all = Array.from({ length: 40 }, (_, i) => wt(i));
+  // 已从侧边栏移除的旧对话：只有任务历史里有，它的 worktree 还在
+  const old = { ...wt(38), id: "old", prompt: "旧对话", dismissedAt: at(0) };
+  // 没有对应行的对话：侧边栏不动
+  const bare = { ...task, id: "bare", prompt: "没有 worktree", summary: null };
+  const details = Object.fromEntries(
+    [...all, old, bare].map((t) => [
+      `GET ${B}/tasks/${t.id}`,
+      { body: { task: t, actions: [], transcriptTotal: 0 } },
+    ]),
+  );
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      ...details,
+      [`GET ${B}/tasks?sidebar=1`]: { body: all },
+      [`GET ${B}/tasks?q=*`]: { body: [all[39], old, bare] },
+      [`GET ${B}/tasks?limit=*`]: { body: [all[39], old, bare] },
+    }),
+    platform: "macos",
+    width: 1200,
+    height: 800,
+  });
+  const row = (i: number) => `id:side-group-/w/fe-wt/b${i}`;
+  const inView = (i: number) => {
+    if (!app.shows(row(i))) return false;
+    const box = app.layout("id:sidebar-tasks")!;
+    const r = app.layout(row(i))!;
+    return r.y >= box.y && r.y + r.height <= box.y + box.height + 1;
+  };
+  const openFromHistory = async (id: string, text: string) => {
+    await app.press("id:nav-history");
+    await app.waitFor("id:history-search");
+    if (!app.shows(`id:history-task-${id}`)) await app.type("id:history-search", text);
+    await app.waitFor(`id:history-task-${id}`);
+    await app.press(`id:history-task-${id}`);
+  };
+  await app.waitFor(row(0));
+  expect(inView(39)).toBe(false);
+  // 项目折叠着：展开，并把最底下那一行滚出来
+  await app.press("id:side-repo-fe");
+  await app.waitUntil(() => !app.shows(row(0)));
+  await openFromHistory("w39", "对话");
+  await app.waitUntil(() => inView(39));
+  // 定位只做一次：之后自己滚走、折叠都不会被拽回来
+  await app.scroll("id:sidebar-tasks", -5000);
+  await app.waitUntil(() => inView(0));
+  expect(inView(39)).toBe(false);
+  await app.press("id:side-repo-fe");
+  await app.waitUntil(() => !app.shows(row(0)));
+  // 已移除的旧对话也能认出它的 worktree
+  await openFromHistory("old", "对话");
+  await app.waitUntil(() => inView(38));
+  // 没有对应行：折叠着的项目保持折叠
+  await app.press("id:side-repo-fe");
+  await app.waitUntil(() => !app.shows(row(38)));
+  await openFromHistory("bare", "对话");
+  await app.waitFor("id:chat-input");
+  expect(app.shows(row(38))).toBe(false);
 });
 
 test("a worktree being removed shows 删除中 until it is gone", async () => {
@@ -1120,10 +1247,98 @@ test("instruct and dismiss send the right action", async () => {
   ).toEqual({ action: "instruct", text: "按 master 回答" });
   // 交代完不消失：它还在按指示做，今日页一直留着这条，仍展开着、显示你给的指示
   await app.waitFor("id:today-following-d1");
+  // 在做就是转圈，和别的行一样；任务推送还没到也不能闪成「等你确认」
+  await app.waitFor("id:following-busy-d1-spin");
+  expect(app.shows("id:following-busy-d1-asking")).toBe(false);
   expect(app.shows("id:today-decision-d1")).toBe(false);
   await app.waitFor("text:按 master 回答");
   await app.press("id:today-following-d1");
   expect(app.shows("text:按 master 回答")).toBe(false);
+});
+
+test("a decision takes dropped and pasted files and hands their paths over with the instruction", async () => {
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      [`POST ${B}/decisions/d1`]: { body: { id: "d1", status: "answered" } },
+    }),
+    platform: "macos",
+    width: 1200,
+    height: 800,
+  });
+  await app.keyboard.press("ctrl+6");
+  await app.press("id:today-decision-d1");
+  await app.waitFor("id:decision-text-d1");
+  await app.dropFiles("id:decision-text-d1", ["file:///Users/me/a.log"]);
+  await app.waitFor("text:a.log");
+  await app.paste("id:decision-text-d1", { uris: ["file:///Users/me/b.log"] });
+  await app.waitFor("text:b.log");
+  // 本机路径发到 Slack 没意义：有附件时不能直接发回复，移除后恢复
+  expect(app.enabled("id:decision-send-d1")).toBe(false);
+  await app.waitFor("id:decision-files-hint-d1");
+  await app.press("id:decision-files-d1-remove-b.log");
+  await app.press("id:decision-files-d1-remove-a.log");
+  expect(app.enabled("id:decision-send-d1")).toBe(true);
+  expect(app.shows("id:decision-files-hint-d1")).toBe(false);
+  // 只给附件不写字也能交代
+  await app.clear("id:decision-text-d1");
+  expect(app.enabled("id:decision-instruct-d1")).toBe(false);
+  await app.dropFiles("id:decision-text-d1", ["file:///Users/me/a.log"]);
+  await app.waitFor("text:a.log");
+  await app.type("id:decision-text-d1", "看这个日志");
+  await app.press("id:decision-instruct-d1");
+  await app.waitUntil(() => app.requests().some((r) => r.method === "POST"));
+  expect(
+    JSON.parse(app.requests().find((r) => r.method === "POST")!.body as string),
+  ).toEqual({
+    action: "instruct",
+    text: "看这个日志\n\n附件（本机文件，按路径读取）：\n- /Users/me/a.log",
+  });
+});
+
+test("files dropped on a decision card inside the chat stay on the card, not the chat input", async () => {
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      ...withTerminal(true),
+      [`POST ${B}/decisions/d1`]: { body: { id: "d1", status: "answered" } },
+    }),
+    platform: "macos",
+    width: 1200,
+    height: 800,
+  });
+  await openT1(app);
+  await app.waitFor("id:chat-input");
+  await app.keyboard.press("ctrl+6");
+  await app.waitFor("id:chat-decision-d1");
+  await app.dropFiles("id:decision-text-d1", ["file:///Users/me/a.log"]);
+  await app.waitFor("id:decision-files-d1");
+  expect(app.shows("id:chat-files")).toBe(false);
+  await app.clear("id:decision-text-d1");
+  await app.press("id:decision-instruct-d1");
+  await app.waitUntil(() => app.requests().some((r) => r.method === "POST" && r.url === `${B}/decisions/d1`));
+  expect(
+    JSON.parse(app.requests().find((r) => r.url === `${B}/decisions/d1`)!.body as string),
+  ).toEqual({ action: "instruct", text: "附件（本机文件，按路径读取）：\n- /Users/me/a.log" });
+});
+
+test("develop carries the files dropped on a dev decision", async () => {
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      [`POST ${B}/decisions/d2`]: { body: { id: "d2", status: "answered" } },
+    }),
+    platform: "macos",
+    width: 1200,
+    height: 800,
+  });
+  await app.keyboard.press("ctrl+0");
+  await app.press("id:today-decision-d2");
+  await app.waitFor("id:decision-text-d2");
+  await app.dropFiles("id:decision-text-d2", ["file:///Users/me/spec.pdf"]);
+  await app.waitFor("text:spec.pdf");
+  await app.press("id:decision-develop-d2");
+  await app.waitUntil(() => app.requests().some((r) => r.method === "POST"));
+  const body = JSON.parse(app.requests().find((r) => r.method === "POST")!.body as string);
+  expect(body.action).toBe("develop");
+  expect(body.text).toContain("附件（本机文件，按路径读取）：\n- /Users/me/spec.pdf");
 });
 
 test("a dev decision shows the worktree and confirms with develop", async () => {
@@ -1148,6 +1363,31 @@ test("a dev decision shows the worktree and confirms with develop", async () => 
   expect(
     JSON.parse(app.requests().find((r) => r.method === "POST")!.body as string),
   ).toEqual({ action: "develop", text: "只改 zh-CN 的 locale" });
+});
+
+test("confirming a dev decision stays locked after collapsing and reopening the card", async () => {
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      [`POST ${B}/decisions/d2`]: { status: 409, body: { error: "建 worktree 失败" }, delay: 2500 },
+    }),
+    width: 1200,
+    height: 800,
+  });
+  await app.keyboard.press("ctrl+0");
+  await app.press("id:today-decision-d2");
+  await app.press("id:decision-develop-d2");
+  await app.waitFor("text:正在开工…");
+  // 收起再展开，卡片重建了也还是处理中
+  await app.press("id:today-decision-d2");
+  await app.waitUntil(() => !app.shows("id:decision-develop-d2"));
+  await app.press("id:today-decision-d2");
+  await app.waitFor("text:正在开工…");
+  for (const b of ["develop", "instruct", "dismiss"])
+    expect(app.enabled(`id:decision-${b}-d2`)).toBe(false);
+  expect(app.requests().filter((r) => r.method === "POST")).toHaveLength(1);
+  // 失败了说明原因，并且可以再点
+  await app.waitFor("text:建 worktree 失败", { timeout: 5000 });
+  expect(app.enabled("id:decision-develop-d2")).toBe(true);
 });
 
 test("a dev decision with open questions must answer them all before develop", async () => {
@@ -1181,6 +1421,32 @@ test("a dev decision with open questions must answer them all before develop", a
     text: "改拖拽排序传 sort_val",
     openAnswers: ["一起改（推荐）", "固定在最后"],
   });
+});
+
+test("picking an option fills the input so it can be edited before develop", async () => {
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      [`POST ${B}/decisions/d3`]: { body: { id: "d3", status: "answered" } },
+    }),
+    width: 1200,
+    height: 800,
+  });
+  await app.keyboard.press("ctrl+d");
+  await app.press("id:today-decision-d3");
+  await app.press("id:decision-open-d3-0-opt-0");
+  await app.waitUntil(() => app.value("id:decision-open-d3-0") === "一起改（推荐）");
+  // 换一个选项，输入框跟着换
+  await app.press("id:decision-open-d3-0-opt-1");
+  await app.waitUntil(() => app.value("id:decision-open-d3-0") === "只改关闭原因页");
+  // 接着选项往后写，提交的是改过的内容
+  await app.type("id:decision-open-d3-0", "，表单下期再说");
+  expect(app.value("id:decision-open-d3-0")).toBe("只改关闭原因页，表单下期再说");
+  await app.type("id:decision-open-d3-1", "固定在最后");
+  await app.press("id:decision-develop-d3");
+  await app.waitUntil(() => app.requests().some((r) => r.method === "POST"));
+  expect(
+    JSON.parse(app.requests().find((r) => r.method === "POST")!.body as string).openAnswers,
+  ).toEqual(["只改关闭原因页，表单下期再说", "固定在最后"]);
 });
 
 test("a dev decision question can be handed back to ask the sender first", async () => {
@@ -1574,14 +1840,20 @@ test("todos the agent already finished sit in their own group with a one-press c
   await app.waitFor("text:做完了，等你确认 1");
   await app.waitFor("text:录手机端素材发给小黄");
   expect(app.shows("id:todo-quick-done-td1")).toBe(false);
+  // 先弹窗问，取消就不动
   await app.press("id:todo-quick-done-td2");
+  await app.press("id:finish-ask-cancel");
+  await app.waitUntil(() => !app.shows("id:finish-ask-cancel"));
+  expect(app.shows("id:todo-quick-done-td2")).toBe(true);
+  await app.press("id:todo-quick-done-td2");
+  await app.press("id:finish-ask-ok");
   await app.waitUntil(() => !app.shows("text:录好的素材"));
   // 做完的确认掉了，还没动的照样在
   expect(app.shows("text:/^做完了，等你确认/")).toBe(false);
   expect(app.shows("text:录手机端素材发给小黄")).toBe(true);
 });
 
-test("做完的对话留在「待你处理」，点「确认完成」才收走", async () => {
+test("单独派的一个任务做完留在「待你处理」，点「确认完成」才收走", async () => {
   const chat = {
     ...task,
     id: "t9",
@@ -1593,9 +1865,7 @@ test("做完的对话留在「待你处理」，点「确认完成」才收走",
   const app = await open("../AppHarness.tsx", {
     network: routes({
       [`GET ${B}/tasks?unreviewed=1`]: { body: [chat] },
-      [`POST ${B}/tasks/review`]: {
-        body: [{ ...chat, reviewedAt: new Date().toISOString() }],
-      },
+      [`POST ${B}/things/finish`]: { body: { kept: 0, stories: {} } },
     }),
     width: 1200,
     height: 800,
@@ -1603,13 +1873,38 @@ test("做完的对话留在「待你处理」，点「确认完成」才收走",
   await app.waitFor("id:today-handle");
   await app.waitFor("text:找一些客户端渲染组件的 UI 设计");
   await app.press("id:review-done-t9");
+  await app.press("id:finish-ask-ok");
   await app.waitUntil(() => !app.shows("id:review-task-t9"));
-  expect(
-    app
-      .requests()
-      .some((r) => r.url === `${B}/tasks/review` && r.body?.includes("t9")),
-  ).toBe(true);
+  const post = app.requests().find((r) => r.url === `${B}/things/finish`)!;
+  expect(JSON.parse(post.body as string)).toEqual({ storyId: null, taskIds: ["t9"], todoIds: [] });
   expect(app.shows("id:today-handle")).toBe(false);
+});
+
+test("同一个 worktree 里移除了的对话不再出现在「待你处理」，没移除的照常；重启后也认得", async () => {
+  const workspace = { path: "/w/fe-wt/feat-a", repoPath: "/w/fe", repo: "fe", branch: "feat/a", exists: true };
+  const chat = (id: string, prompt: string, o = {}) => ({
+    ...task, id, prompt, summary: `${prompt}的结果`, objectKey: null, workspace,
+    status: "done", finishedAt: new Date().toISOString(), reviewedAt: null, dismissedAt: null, ...o,
+  });
+  const dismissedAt = "2026-12-26T16:12:20.333Z";
+  const gone = chat("gone", "优化整体设计", { status: "waiting_you", dismissedAt });
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      [`GET ${B}/tasks?unreviewed=1`]: {
+        body: [chat("gone2", "修一下报错", { dismissedAt }), chat("keep1", "推翻重来"), chat("keep2", "页面在哪个模块")],
+      },
+      [`GET ${B}/todos?status=open`]: { body: [todo({ id: "td-gone", taskId: "gone", title: "看新风格的效果", due: null })] },
+      [`GET ${B}/tasks/gone`]: { body: { task: gone, activity: [], transcript: [], transcriptTotal: 0 } },
+    }),
+    width: 1200,
+    height: 800,
+  });
+  await app.waitFor("text:2 项");
+  await app.press("id:thing-review:keep1");
+  await app.waitFor("id:review-task-keep2");
+  expect(app.shows("id:review-task-keep1")).toBe(true);
+  expect(app.shows("id:review-task-gone2")).toBe(false);
+  expect(app.texts().some((t) => /看新风格的效果|优化整体设计|修一下报错/.test(t))).toBe(false);
 });
 
 test("它在做的待办不进「待你处理」，单独列在下面的「它在做」一栏", async () => {
@@ -1665,6 +1960,130 @@ test("事项行跟着任务状态走：任务续跑后不再写「要你动手�
   expect(app.shows("id:today-doing")).toBe(true);
   expect(app.shows("id:today-handle")).toBe(false);
   expect(app.texts().some((t) => t.startsWith("要你动手"))).toBe(false);
+});
+
+test("它在做的事只是在等后台监听回来：图标换沙漏不转圈，真有对话在干活才转", async () => {
+  const background = (id: string, waitingBackground: string | null) => ({
+    ...task,
+    id,
+    prompt: "发sit",
+    status: "running",
+    objectKey: "meegle:24100011",
+    waitingBackground,
+  });
+  const openWith = (list: unknown[]) =>
+    open("../AppHarness.tsx", {
+      network: routes({
+        [`GET ${B}/tasks?status=queued,running,waiting_reply,waiting_you`]: { body: list },
+      }),
+      width: 1200,
+      height: 800,
+    });
+  const idle = await openWith([background("b1", "后台盯 MR 合入"), background("b2", "盯部署")]);
+  await idle.waitFor("text:2 项");
+  await idle.waitFor("label:等后台：后台盯 MR 合入、盯部署");
+  expect(idle.shows("id:thing-busy-running:b1-spin")).toBe(false);
+  await idle.press("id:thing-running:b1");
+  await idle.waitFor("id:running-chat-busy-b1-waiting");
+  const busy = await openWith([background("b1", "后台盯 MR 合入"), background("b2", null)]);
+  await busy.waitFor("text:2 项");
+  expect(busy.shows("label:等后台：后台盯 MR 合入")).toBe(false);
+  await busy.waitFor("id:thing-busy-running:b1-spin");
+});
+
+test("它在做的事停在弹窗上等你确认：图标换 ⚠ 不转圈", async () => {
+  const running = (id: string, more: object) => ({
+    ...task,
+    id,
+    prompt: "找小林建配置项",
+    status: "running",
+    objectKey: "meegle:24100011",
+    ...more,
+  });
+  const at = "2026-11-26T10:20:00.000Z";
+  const openWith = (list: unknown[], todos: unknown[] = []) =>
+    open("../AppHarness.tsx", {
+      network: routes({
+        [`GET ${B}/tasks?status=queued,running,waiting_reply,waiting_you`]: { body: list },
+        [`GET ${B}/todos?status=open`]: { body: todos },
+      }),
+      width: 1200,
+      height: 800,
+    });
+  // 只画在终端里的框；同一件事另一个对话还在跑，也先提醒你
+  const dialog = await openWith([
+    running("b1", { terminalDialog: { from: null, text: "Do you want to proceed?", at } }),
+    running("b2", {}),
+  ]);
+  await dialog.waitFor("text:2 项");
+  await dialog.waitFor("id:thing-busy-running:b1-asking");
+  expect(dialog.shows("id:thing-busy-running:b1-spin")).toBe(false);
+  await dialog.press("id:thing-running:b1");
+  await dialog.waitFor("id:running-chat-busy-b1-asking");
+  await dialog.waitFor("text:等你确认");
+  await dialog.waitFor("id:running-chat-busy-b2-spin");
+  // 护栏弹的确认（例如发 Slack）：待办那一行还列在「它在做」
+  const confirm = await openWith(
+    [running("b1", { pendingConfirm: { tool: "slack_send_message", detail: "message: hi", at } })],
+    [todo({ id: "m1", taskId: "b1", title: "找小林建配置项", detail: null, due: null, work: { taskId: "b1", status: "running" } })],
+  );
+  await confirm.waitFor("id:today-doing");
+  await confirm.waitFor("id:todo-state-m1-asking");
+  expect(confirm.shows("id:todo-state-m1-spin")).toBe(false);
+});
+
+test("同一个 worktree 里另开的对话在跑：待办那一行挪到「它在做」，停下来回到「待你处理」", async () => {
+  const workspace = { path: "/w/fe-wt/feat-a", repoPath: "/w/fe", repo: "fe", branch: "feat/a", exists: true };
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      [`GET ${B}/todos?status=open`]: {
+        body: [todo({ id: "mr", taskId: "wa", title: "review 并合入 MR", detail: null, due: null })],
+      },
+      // 留下待办的对话不在侧边栏了：单独补拉，才知道它在哪个 worktree
+      [`GET ${B}/tasks/wa`]: { body: { ...detail, task: { ...task, id: "wa", status: "waiting_you", workspace } } },
+    }),
+    width: 1200,
+    height: 800,
+  });
+  await app.waitFor("text:review 并合入 MR");
+  expect(app.shows("id:today-doing")).toBe(false);
+  // t9：同一个 worktree 里另开的对话跑起来了
+  await app.keyboard.press("ctrl+4");
+  await app.waitFor("text:它在做：残留的任务");
+  expect(app.shows("id:today-doing")).toBe(true);
+  expect(app.shows("id:today-handle")).toBe(false);
+  await app.press("id:thing-todo:mr");
+  await app.waitFor("id:running-chat-t9");
+  expect(app.shows("id:todo-mr")).toBe(true);
+  await app.keyboard.press("ctrl+e");
+  await app.waitFor("id:today-handle");
+  expect(app.shows("id:today-doing")).toBe(false);
+  expect(app.shows("text:它在做：残留的任务")).toBe(false);
+});
+
+test("主对话等你决定、同一个 worktree 里另开的对话在跑：等你的留在「待你处理」，在跑的列进「它在做」", async () => {
+  const workspace = { path: "/w/fe-wt/feat-a", repoPath: "/w/fe", repo: "fe", branch: "feat/a", exists: true };
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      [`GET ${B}/decisions*`]: ({ url }) => ({
+        body: url!.includes("status=pending") ? [{
+          id: "dw", taskId: "wa", question: "8143 现在发生产吗？", context: "", suggestion: null, replyTarget: null,
+          workspace: null, openQuestions: null, status: "pending", answer: null,
+          createdAt: "2026-11-26T10:00:00.000Z", answeredAt: null,
+        }] : [],
+      }),
+      [`GET ${B}/tasks?status=queued,running,waiting_reply,waiting_you`]: {
+        body: [{ ...task, id: "wb", status: "running", workspace }],
+      },
+      [`GET ${B}/tasks?sidebar=1`]: { body: [{ ...task, id: "wa", status: "waiting_decision", workspace }] },
+    }),
+    width: 1200,
+    height: 800,
+  });
+  await app.waitFor("text:另有 1 个对话在做");
+  expect(app.shows("id:today-handle")).toBe(true);
+  expect(app.shows("id:today-doing")).toBe(true);
+  expect(app.shows("id:running-chat-wb")).toBe(true);
 });
 
 test("同一件事堆的几条待办只占一行：显示这件事和最新的下一步，展开可一键只留最新一条", async () => {
@@ -2285,6 +2704,7 @@ test("today lists the Meegle requirements due today; bugs are a link away and la
             title: "下个月才提测的",
             due: "2999-01-04",
             start: "2999-01-01",
+            techDocs: [{ label: null, url: "https://docs.example/s3" }],
           }),
           mi({
             id: "s4",
@@ -2319,10 +2739,17 @@ test("today lists the Meegle requirements due today; bugs are a link away and la
   await app.waitFor("text:会员等级模型");
   await app.waitFor("text:已经开工还没到截止的");
   expect(app.shows("text:下个月才提测的")).toBe(false);
+  // 服务端贴了技术文档：折叠着就有提示，展开后点一下直接打开
+  await app.waitFor("text:1 项已有技术文档");
   await app.press("id:meegle-later-untested");
   await app.waitFor("text:下个月才提测的");
+  expect(app.shows("id:today-meegle-doc-s4")).toBe(false);
+  await app.press("id:today-meegle-doc-s3");
   await app.press("id:meegle-bug-b1");
-  expect(app.openedUrls()).toEqual(["https://meegle.example/issue/b1"]);
+  expect(app.openedUrls()).toEqual([
+    "https://docs.example/s3",
+    "https://meegle.example/issue/b1",
+  ]);
 });
 
 test("Meegle page groups bugs by linked requirement or by system, and a batch can be marked or sent off to be fixed", async () => {
@@ -2705,11 +3132,10 @@ async function openT1(app: Awaited<ReturnType<typeof open>>) {
   await app.keyboard.press("ctrl+1");
   await app.press("id:activity-101");
 }
-/** claude 自己的终端画面：它弹了框等你时，从对话里的提示卡片拉出来 */
+/** claude 自己的画面：它弹了没有编号选项的框时，直接展开在对话里 */
 async function openT1Terminal(app: Awaited<ReturnType<typeof open>>) {
   await openT1(app);
-  await app.press("id:chat-dialog-terminal");
-  await app.waitFor("id:terminal-drawer");
+  await app.waitFor("id:chat-screen");
 }
 /** 在 t1 的目录里开的 shell */
 const shellT1 = {
@@ -2726,7 +3152,7 @@ const withTerminal = (alive: boolean) => ({
   [`POST ${B}/tasks/t1/terminal/close`]: { body: { ok: true } },
 });
 
-/** 终端里停着一个等你答的框：对话里有「去终端处理」 */
+/** 终端里停着一个等你答的框：对话里就地展开画面 */
 const withTerminalDialog = (alive: boolean) => ({
   ...withTerminal(alive),
   [`GET ${B}/tasks/t1`]: {
@@ -2803,10 +3229,10 @@ test("closing the terminal drawer and reopening it keeps the live terminal as it
   await terminalLive(app);
   await app.type("id:task-terminal", "ls");
   await app.waitUntil(() => /> ?ls/.test(termText(app)));
-  await app.press("id:terminal-drawer-close");
-  await app.waitUntil(() => !app.shows("id:terminal-drawer"));
+  await app.press("id:chat-screen-close");
+  await app.waitUntil(() => !app.shows("id:chat-screen"));
   expect(app.shows("id:task-terminal")).toBe(false);
-  await app.press("id:chat-dialog-terminal");
+  await app.press("id:chat-dialog-screen");
   await app.waitFor("id:task-terminal");
   // 重连的话 agentd 会带 reset 整段回放，回显的 ls 就没了；状态也不会先闪「连接终端…」
   expect(app.shows("text:连接终端…")).toBe(false);
@@ -2905,6 +3331,59 @@ test("switching away from chat and back keeps where you scrolled to, without rel
   expect(loads()).toBe(before);
 });
 
+test("jumping again to the conversation already open goes back to the very bottom, also from its terminal", async () => {
+  const msgs = Array.from({ length: 60 }, (_, i) =>
+    i % 2
+      ? { type: "assistant", message: { content: [{ type: "text", text: `回复 ${i}` }] } }
+      : { type: "user", message: { content: `消息 ${i}` } },
+  );
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      ...withTerminal(true),
+      [`GET ${B}/terminals?task=t1`]: { body: [shellT1] },
+      [`GET ${B}/tasks/t1`]: {
+        body: { ...detail, terminal: { alive: true }, transcriptTotal: msgs.length },
+      },
+      [`GET ${B}/tasks/t1/transcript*`]: {
+        body: {
+          total: msgs.length,
+          entries: msgs.map((message, seq) => ({ seq, at: "2026-11-26T10:00:00.000Z", message })),
+        },
+      },
+    }),
+    width: 1200,
+    height: 800,
+  });
+  await openT1(app);
+  await app.waitFor("text:回复 59");
+  // ctrl+6：t1 有件事等你决定，点提醒就是跳到 t1
+  await app.keyboard.press("ctrl+6");
+  const jump = async () => {
+    await app.press("id:reminder-bell");
+    await app.press("id:reminder-d:d1");
+  };
+  const up = async () => {
+    await app.press("id:chat-to-top");
+    await app.waitUntil(() => !app.layout("text:消息 0")?.clipped);
+    await app.wait(500);
+    expect(app.shows("id:chat-to-bottom")).toBe(true);
+  };
+  const atEnd = async () => {
+    await app.wait(500);
+    const list = app.layout("id:chat-list")!;
+    expect(list.y + list.height).toBeLessThanOrEqual(app.layout("id:chat-input")!.y);
+    expect(app.shows("id:chat-to-bottom")).toBe(false);
+  };
+  await up();
+  await jump();
+  await atEnd();
+  await up();
+  await app.press("id:wt-shell-sh-1");
+  await app.waitFor("id:task-terminal");
+  await jump();
+  await atEnd();
+});
+
 test("opening a long conversation lands on the very bottom and stays there while pages and markdown are still laying out", async () => {
   const long = (i: number) =>
     Array.from({ length: 6 }, (_, k) => `第 ${i}-${k} 段：**说明**\n\n- 甲\n- 乙\n\n\`\`\`ts\nconst a = ${k}\n\`\`\``).join("\n\n");
@@ -2948,6 +3427,45 @@ test("opening a long conversation lands on the very bottom and stays there while
   await app.waitUntil(() => !app.layout("text:最后一条回复")?.clipped);
   await app.waitUntil(() => !app.shows("id:chat-to-bottom"));
 }, 60000);
+
+test("a long conversation only renders rows near the viewport, and what you expanded stays expanded after scrolling away", async () => {
+  const total = 600;
+  const msgs = Array.from({ length: total }, (_, i) =>
+    i === 1 || i === 301
+      ? { type: "assistant", message: { content: [{ type: "tool_use", id: `u${i}`, name: "Bash", input: { command: `echo ${i}` } }] } }
+      : i % 2
+        ? { type: "assistant", message: { content: [{ type: "text", text: `回复 ${i}` }] } }
+        : { type: "user", message: { content: `消息 ${i}` } },
+  );
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      ...withTerminal(true),
+      [`GET ${B}/tasks/t1`]: { body: { ...detail, terminal: { alive: true }, transcriptTotal: total } },
+      [`GET ${B}/tasks/t1/transcript*`]: {
+        body: { total, entries: msgs.map((message, seq) => ({ seq, at: "2026-11-26T10:00:00.000Z", message })) },
+      },
+    }),
+    width: 1200,
+    height: 800,
+  });
+  await openT1(app);
+  await app.waitFor(`text:回复 ${total - 1}`);
+  // 六百条只画眼前那一屏附近的
+  expect(app.texts().filter((t) => /^(消息|回复) \d+$/.test(t)).length).toBeLessThan(100);
+  await app.press("id:chat-to-top");
+  await app.waitFor("id:tools-1-0");
+  await app.wait(500);
+  await app.press("id:tools-1-0");
+  await app.waitFor("id:tool-u1");
+  await app.press("id:chat-to-bottom");
+  await app.waitFor(`text:回复 ${total - 1}`);
+  await app.waitUntil(() => app.count("id:tools-1-0") === 0);
+  await app.press("id:chat-to-top");
+  await app.waitFor("id:tools-1-0");
+  // 还开着；行被回收给别的消息用过，也没把展开带给别人
+  await app.waitFor("id:tool-u1");
+  expect(app.count("id:tool-u301")).toBe(0);
+});
 
 test("scrolled past your question, a bar on top shows it and jumps back to it", async () => {
   const long = Array.from({ length: 40 }, (_, i) => `第 ${i} 段说明`).join("\n\n");
@@ -3023,24 +3541,22 @@ test("a closed claude terminal can be reopened on the same session through agent
   );
 });
 
-test("chat pulls out the claude terminal in a drawer and closes it", async () => {
+test("a dialog without numbered options opens the claude screen right in the chat, and it folds away", async () => {
   const app = await open("../AppHarness.tsx", {
     network: routes(withTerminalDialog(true)),
     width: 1200,
     height: 800,
   });
   await openT1(app);
-  await app.waitFor("id:chat-dialog-terminal");
+  await app.waitFor("id:chat-dialog");
   expect(app.shows("id:tab-overview")).toBe(false);
   // 会话就是会话：对话里没有终端子页签
   expect(app.shows("id:tab-terminal")).toBe(false);
-  expect(app.shows("id:task-terminal")).toBe(false);
-  await app.press("id:chat-dialog-terminal");
-  await app.waitFor("id:terminal-drawer");
+  await app.waitFor("id:chat-screen");
   await app.waitFor("id:task-terminal");
-  await app.press("id:terminal-drawer-close");
-  await app.waitUntil(() => !app.shows("id:terminal-drawer"));
-  // 关了抽屉还在对话页
+  await app.press("id:chat-screen-close");
+  await app.waitUntil(() => !app.shows("id:chat-screen"));
+  // 收起后还在对话页
   expect(app.shows("id:chat-input")).toBe(true);
 });
 
@@ -3310,6 +3826,34 @@ test("a task with a claude terminal opens on the chat: transcript as bubbles, se
   expect(JSON.parse(String(post?.body))).toEqual({ text: "再加个单测" });
 });
 
+test("links in the chat are clickable: MR numbers whose URL came up, bare URLs, in replies and in what you said", async () => {
+  const mr = "https://gitlab.example/fe/web/-/merge_requests/1915";
+  const msgs = [
+    { type: "user", message: { content: "看 https://example.com/wiki?a=1 还有没迁移的吗" } },
+    { type: "assistant", message: { content: [{ type: "text", text: `建好了：${mr}` }] } },
+    { type: "assistant", message: { content: [{ type: "text", text: "- review 并合入 MR !1915，合入后发 canary3" }] } },
+  ];
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      ...withTerminal(true),
+      [`GET ${B}/tasks/t1/transcript*`]: {
+        body: {
+          total: msgs.length,
+          entries: msgs.map((message, seq) => ({ seq, at: "2026-11-26T10:00:00.000Z", message })),
+        },
+      },
+    }),
+    width: 1200,
+    height: 800,
+  });
+  await openT1(app);
+  await app.waitFor("text:MR !1915");
+  await app.press("text:MR !1915");
+  await app.press("text:https://example.com/wiki?a=1");
+  await app.waitUntil(() => app.openedUrls().length === 2);
+  expect(app.openedUrls()).toEqual([mr, "https://example.com/wiki?a=1"]);
+});
+
 test("a decision waiting on this task shows as a card in its chat and can be answered there", async () => {
   const app = await open("../AppHarness.tsx", {
     network: routes({
@@ -3372,6 +3916,36 @@ test("a card already closed (you replied in Slack yourself) stays in the chat wi
   await app.press("id:chat-closed-decision-dc1-toggle");
   await app.waitFor("id:chat-closed-decision-dc1-suggestion");
   await app.waitFor("id:chat-closed-decision-dc1-suggestion-copy");
+});
+
+test("a command in a reply can be copied with one press on its code block", async () => {
+  const cmd = "~/bin/nsh run tests/demo/TypingDemoApp.tsx --port 7445";
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      ...withTerminal(true),
+      [`GET ${B}/tasks/t1/transcript*`]: {
+        body: {
+          total: 1,
+          entries: [
+            {
+              seq: 0,
+              at: "2026-12-15T10:00:00.000Z",
+              message: {
+                type: "assistant",
+                message: { content: [{ type: "text", text: `重新启动：\n\n\`\`\`bash\n${cmd}\n\`\`\`` }] },
+              },
+            },
+          ],
+        },
+      },
+    }),
+    width: 1200,
+    height: 800,
+  });
+  await openT1(app);
+  await app.waitFor("id:chat-msg-0-0");
+  await app.press("label:复制代码");
+  await app.waitUntil(() => app.clipboard()?.trimEnd() === cmd);
 });
 
 test("a closed card sits where it came up in the conversation, not stuck under the latest message, and is marked handled", async () => {
@@ -3529,7 +4103,9 @@ test("a form an MCP server left in the terminal shows above the chat input; canc
   });
   await openT1(app);
   await app.waitFor("id:chat-dialog");
-  await app.waitFor("text:终端里 MCP「opsdesk」弹了个表单在等你填");
+  await app.waitFor("text:MCP「opsdesk」弹了个表单在等你填");
+  await app.press("id:chat-dialog-screen");
+  await app.waitFor("id:chat-dialog-text");
   expect(app.texts().some((t) => t.includes("写入线上环境：HK prod"))).toBe(true);
   // 提示条在输入框上面
   expect(app.layout("id:chat-dialog")!.y).toBeLessThan(app.layout("id:chat-input")!.y);
@@ -3539,6 +4115,124 @@ test("a form an MCP server left in the terminal shows above the chat input; canc
   );
   const post = app.requests().find((r) => r.url === `${B}/tasks/t1/message`);
   expect(JSON.parse(String(post?.body))).toEqual({ keys: "\x1b" });
+});
+
+/** t1 的对话内容：按会话日志的样子给 */
+const withMsgs = (msgs: unknown[]) => ({
+  [`GET ${B}/tasks/t1/transcript*`]: {
+    body: { total: msgs.length, entries: msgs.map((message, seq) => ({ seq, at: "2026-11-26T10:00:00.000Z", message })) },
+  },
+});
+const use = (id: string, name: string, input: unknown) => ({ type: "assistant", message: { content: [{ type: "tool_use", id, name, input }] } });
+const result = (id: string, content: unknown, o: { is_error?: boolean; toolUseResult?: unknown } = {}) => ({
+  type: "user",
+  toolUseResult: o.toolUseResult,
+  message: { content: [{ type: "tool_result", tool_use_id: id, content, is_error: o.is_error }] },
+});
+
+test("numbered options of a claude dialog are buttons in the chat, answered against that very dialog", async () => {
+  const dialog = { from: null, text: "要覆盖吗？\n❯ 1. 覆盖\n2. 换个名字\n3. 不要", at: "2026-12-16T06:38:53.317Z" };
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      ...withTerminal(true),
+      [`GET ${B}/tasks/t1`]: { body: { ...detail, task: { ...task, status: "running", terminalDialog: dialog }, terminal: { alive: true } } },
+      [`POST ${B}/tasks/t1/message`]: { body: { ok: true, result: "sent" } },
+    }),
+    width: 1200,
+    height: 800,
+  });
+  await openT1(app);
+  await app.waitFor("id:chat-dialog-option-3");
+  // 有按钮可点就不展开画面
+  expect(app.shows("id:chat-screen")).toBe(false);
+  await app.press("id:chat-dialog-option-2");
+  const posts = () => app.requests().filter((r) => r.method === "POST" && r.url === `${B}/tasks/t1/message`);
+  await app.waitUntil(() => posts().length === 1);
+  expect(JSON.parse(String(posts()[0].body))).toEqual({ keys: "2", dialog: dialog.at });
+});
+
+test("a run that could not start shows the reason and the undelivered message in the chat, with retry right there", async () => {
+  const failed = { ...task, status: "failed", error: "启动 claude 失败：agentd 的安装目录不在了（/old）", resumePrompt: "继续" };
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      ...withTerminal(false),
+      ...withMsgs([{ type: "assistant", message: { content: [{ type: "text", text: "上一轮的回答" }] } }]),
+      [`GET ${B}/tasks/t1`]: { body: { ...detail, task: failed, terminal: { alive: false } } },
+      [`POST ${B}/tasks/t1/retry`]: { body: { ...failed, status: "queued", error: null } },
+    }),
+    width: 1200,
+    height: 800,
+  });
+  await openT1(app);
+  await app.waitFor("id:chat-failed");
+  expect(app.texts().some((t) => t.includes("agentd 的安装目录不在了"))).toBe(true);
+  expect(app.shows("id:chat-undelivered")).toBe(true);
+  expect(app.shows("text:没跑起来，刚才的话还没送到")).toBe(true);
+  expect(app.shows("id:chat-failed-screen")).toBe(false);
+  await app.press("id:chat-failed-retry");
+  await app.waitUntil(() => app.requests().some((r) => r.method === "POST" && r.url === `${B}/tasks/t1/retry`));
+  await app.waitUntil(() => !app.shows("id:chat-failed"));
+});
+
+test("tool calls in the chat open to their command output, errors and file diffs", async () => {
+  const long = Array.from({ length: 10 }, (_, i) => `line ${i + 1}`).join("\n");
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      ...withTerminal(true),
+      ...withMsgs([
+        use("a", "Bash", { command: "npm test" }),
+        result("a", `\x1b[32m${long}\x1b[39m`),
+        use("b", "Bash", { command: "false" }),
+        result("b", "Exit code 1\nboom", { is_error: true }),
+        use("c", "Edit", { file_path: "/w/fe/a.ts" }),
+        result("c", "The file has been updated", { toolUseResult: { filePath: "/w/fe/a.ts", structuredPatch: [{ lines: [" x", "-old", "+new"] }] } }),
+      ]),
+    }),
+    width: 1200,
+    height: 800,
+  });
+  await openT1(app);
+  await app.waitFor("text:用了 3 次工具：Bash、Edit");
+  expect(app.shows("text:1 次出错")).toBe(true);
+  await app.press("id:tools-0-0");
+  await app.waitFor("id:tool-a-output");
+  const has = (s: string) => app.texts().some((t) => t.includes(s));
+  expect(has("line 4")).toBe(true);
+  expect(has("line 5")).toBe(false);
+  expect(has("boom")).toBe(true);
+  expect(has("+new") && has("-old")).toBe(true);
+  expect(has("The file has been updated")).toBe(false);
+  await app.press("id:tool-a-more");
+  await app.waitUntil(() => has("line 10"));
+  expect(has("\x1b")).toBe(false);
+});
+
+test("the chat says which step is running, and shows what the terminal would: retries, command output, background results", async () => {
+  const running = { ...task, status: "running" };
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      ...withTerminal(true),
+      [`GET ${B}/tasks/t1`]: { body: { ...detail, task: running, terminal: { alive: true } } },
+      ...withMsgs([
+        { type: "system", subtype: "api_error", error: { formatted: "Connection dropped" }, retryAttempt: 1, maxRetries: 10 },
+        { type: "system", subtype: "api_error", error: { formatted: "Connection dropped" }, retryAttempt: 2, maxRetries: 10 },
+        { type: "user", message: { content: "<local-command-stdout>Total cost: $1.20</local-command-stdout>" } },
+        { type: "user", message: { content: "<task-notification>\n<summary>Agent 查完了</summary>\n<result>没有遗漏</result>\n</task-notification>" } },
+        use("z", "Bash", { command: "npm run build" }),
+      ]),
+    }),
+    width: 1200,
+    height: 800,
+  });
+  await openT1(app);
+  await app.waitFor("text:正在跑 Bash：npm run build");
+  const has = (s: string) => app.texts().some((t) => t.includes(s));
+  expect(has("第 2 次")).toBe(true);
+  expect(has("第 1 次")).toBe(false);
+  expect(has("Total cost: $1.20")).toBe(true);
+  expect(has("task-notification")).toBe(false);
+  await app.press("id:chat-folded-3-0");
+  await app.waitUntil(() => has("没有遗漏"));
 });
 
 test("a card raised mid-turn shows as waiting for you, not as still working, even before the turn ends", async () => {
@@ -3979,6 +4673,39 @@ test("bug fix target: one system with a configured repo opens fix/m-<id>; unknow
   expect(bugFixTarget([b("101", "new", null)])).toContain("meegle.systemRepos");
 });
 
+test("剧本读不到时留着的 Slack 消息：说明为什么没开始，不写「马上开始」", async () => {
+  const at = new Date(Date.now() - 60_000).toISOString();
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      [`GET ${B}/state`]: {
+        body: state(false, {
+          slack: { status: "error", detail: "剧本有误：qa.yaml" },
+          slackInbox: [
+            {
+              key: "slack:D9",
+              from: "小林",
+              channelName: "小林",
+              isDm: true,
+              text: "这个字段从哪来的",
+              count: 1,
+              permalink: "",
+              receivedAt: at,
+              startsAt: at,
+              blockedBy: null,
+              held: true,
+            },
+          ],
+        }),
+      },
+    }),
+    width: 1200,
+    height: 800,
+  });
+  await app.waitFor("id:slack-status");
+  await app.press("id:today-others");
+  await app.waitFor("text:剧本读不到，先留着，恢复后自动处理");
+});
+
 test("Slack 消息一收到就进「待你处理」：攒着的显示多久后开始，在跑的显示处理中，不等跑完", async () => {
   const startsAt = new Date(Date.now() + 30_000).toISOString();
   const app = await open("../AppHarness.tsx", {
@@ -4119,6 +4846,88 @@ test("typing / in the chat input lists skills; arrows pick one and Tab fills it 
   );
   // 打了空格就收起
   expect(app.shows("id:chat-skills")).toBe(false);
+});
+
+test("新对话页打「/」也弹 skill 清单，按 worktree 路径拉", async () => {
+  const path = "/w/fe-wt/idle";
+  const st = (path: string, branch: string) => ({
+    path,
+    repo: "fe",
+    exists: true,
+    branch,
+    upstream: null,
+    ahead: null,
+    behind: null,
+    dirty: 0,
+    lastCommitAt: "2026-11-20T10:00:00.000Z",
+    lastSubject: null,
+  });
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      [`GET ${B}/branches`]: { body: [st(path, "feat/idle")] },
+      [`GET ${B}/skills?path=${encodeURIComponent(path)}`]: {
+        body: [
+          { name: "bo-release-today", description: "当天发布", source: "user" },
+          { name: "bo-release-sit", description: "发 sit", source: "user" },
+        ],
+      },
+    }),
+    platform: "macos",
+    width: 1200,
+    height: 800,
+  });
+  await app.waitFor(`id:side-group-${path}`);
+  await app.press(`id:side-group-${path}`);
+  await app.waitFor("id:new-chat-input");
+  await app.type("id:new-chat-input", "/today");
+  await app.waitFor("id:skill-bo-release-today");
+  expect(app.shows("id:skill-bo-release-sit")).toBe(false);
+  // 回车是选中，不会把半截命令当成新对话发出去
+  await app.keyboard.press("enter");
+  await app.waitUntil(() => app.value("id:new-chat-input") === "/bo-release-today ");
+  expect(app.shows("id:new-chat-skills")).toBe(false);
+  expect(app.requests().some((r) => r.method === "POST" && r.url === `${B}/tasks`)).toBe(false);
+});
+
+test("对话输入框里 ↑↓ 翻发过的话：翻到斜杠命令不弹清单，翻过最新一条清空，改过就不再翻", async () => {
+  const msgs = ["第一句", "/deploy", "第三句\n还有一行"].map((content) => ({ type: "user", message: { content } }));
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      ...withTerminal(true),
+      [`GET ${B}/skills?task=t1`]: { body: [{ name: "deploy", description: "", source: "user" }, { name: "deploy-prod", description: "", source: "user" }] },
+      [`GET ${B}/tasks/t1/transcript*`]: {
+        body: { total: msgs.length, entries: msgs.map((message, seq) => ({ seq, at: "2026-11-26T10:00:00.000Z", message })) },
+      },
+    }),
+    width: 1200,
+    height: 800,
+  });
+  await openT1(app);
+  await app.waitFor("text:第一句");
+  const value = () => app.value("id:chat-input");
+  const key = async (k: string, want: string) => {
+    await app.keyboard.press(k);
+    await app.waitUntil(() => value() === want);
+  };
+  await app.type("id:chat-input", "草稿");
+  // 光标在字后面：上下键还是挪光标，不动草稿
+  await app.keyboard.press("down");
+  expect(value()).toBe("草稿");
+  await app.clear("id:chat-input");
+  await key("up", "第三句\n还有一行");
+  await key("up", "/deploy");
+  expect(app.shows("id:chat-skills")).toBe(false);
+  await key("up", "第一句");
+  // 到头了，停住
+  await key("up", "第一句");
+  await key("down", "/deploy");
+  await key("down", "第三句\n还有一行");
+  await key("down", "");
+  // 光标在末尾，接着打字就是改它；改过的不会被 ↓ 冲掉
+  await key("up", "第三句\n还有一行");
+  await key("x", "第三句\n还有一行x");
+  await app.keyboard.press("down");
+  expect(value()).toBe("第三句\n还有一行x");
 });
 
 test("/resume picks an existing claude session, imports it and opens the new task", async () => {

@@ -32,6 +32,7 @@ export interface ReleaseConfig {
 export interface Config {
   port: number
   model: string
+  /** 同时跑几个任务，0 为不限 */
   maxConcurrency: number
   defaultCwd: string
   protectedBranches: string[]
@@ -59,6 +60,8 @@ export interface Config {
     systemPatterns: { new: string | null; old: string | null }
     /** 缺陷上「关联需求」的自定义字段 key；不配只读系统自带的关联字段 */
     storyField: string | null
+    /** 需求上「技术文档链接」的自定义字段 key；配了才提醒「服务端已贴技术文档」 */
+    techDocField: string | null
   }
   /**
    * 审批系统（自带 MCP + OAuth）。origin 形如 https://approval.example.com，不配就不能用 wait_for_approval。
@@ -94,7 +97,7 @@ const schema = z
   .object({
     port: z.number().int().min(1).max(65535),
     model: z.string().min(1),
-    maxConcurrency: z.number().int().min(1).max(16),
+    maxConcurrency: z.number().int().min(0).max(16),
     defaultCwd: z.string().min(1),
     protectedBranches: z.array(z.string().min(1)),
     repos: z.array(z.string().min(1)),
@@ -128,6 +131,7 @@ const schema = z
         systemRepos: z.object({ new: z.string().min(1), old: z.string().min(1) }).partial(),
         systemPatterns: z.object({ new: regex, old: regex }).partial(),
         storyField: z.string().regex(/^\w+$/, '只填字段 key'),
+        techDocField: z.string().regex(/^\w+$/, '只填字段 key'),
       })
       .partial(),
     approval: z
@@ -174,7 +178,7 @@ export async function loadConfig(p: Paths): Promise<Config> {
     calendar: { enabled: true, pollSeconds: 300, calendarIds: ['primary'] },
     weeklyReport: { enabled: true, weekday: 5, time: '18:00' },
     learning: { enabled: true, model: 'sonnet' },
-    meegle: { enabled: true, pollSeconds: 600, projectKey: null, host: 'project.larksuite.com', serverNode: 'Server Development', frontendNode: 'Admin Frontend Development', systemRepos: { new: null, old: null }, systemPatterns: { new: null, old: null }, storyField: null },
+    meegle: { enabled: true, pollSeconds: 600, projectKey: null, host: 'project.larksuite.com', serverNode: 'Server Development', frontendNode: 'Admin Frontend Development', systemRepos: { new: null, old: null }, systemPatterns: { new: null, old: null }, storyField: null, techDocField: null },
     approval: { origin: null, objects: null },
     release: null,
   }

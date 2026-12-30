@@ -1,4 +1,4 @@
-import { Scroll, Text, View, colorScheme, type Component } from 'nsh';
+import { Scroll, Text, View, colorScheme, signal, type Component } from 'nsh';
 import { Button } from "nsh/base";
 import {
   APPEARANCES,
@@ -9,8 +9,10 @@ import {
   paletteName,
   type Palette,
 } from "../theme";
+import { clearUserAvatar, pickUserAvatar, userAvatar } from "../avatar";
 import { hiddenRepos, unhideRepo } from "../hiddenRepos";
 import { Segmented, Toolbar } from "./Chrome";
+import { UserAvatar } from "./UserAvatar";
 
 /** 配色缩略图：画一个迷你窗口（侧边栏 + 选中行 + 正文两行 + 主色按钮），跟着当前明暗显示对应那一套 */
 function Preview(props: { p: () => Palette }) {
@@ -118,12 +120,61 @@ function Section(props: {
   );
 }
 
+/** 你的头像：预览 + 上传 / 恢复默认 */
+function AvatarSetting() {
+  const busy = signal(false);
+  const error = signal<string | null>(null);
+  const run = async (what: string, f: () => Promise<void>) => {
+    if (busy()) return;
+    busy.set(true);
+    error.set(null);
+    try {
+      await f();
+    } catch (e) {
+      error.set(`${what}失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      busy.set(false);
+    }
+  };
+  return (
+    <View class="gap-2">
+      <View class="flex-row items-center gap-3">
+        <UserAvatar size={56} testID="settings-avatar" />
+        <Button
+          testID="avatar-upload"
+          disabled={busy()}
+          onPress={() => void run("上传", pickUserAvatar)}
+          class="rounded-md bg-control px-3 py-1 active:opacity-70 disabled:opacity-40"
+        >
+          <Text class="text-sm text-foreground">{userAvatar() ? "更换图片" : "上传图片"}</Text>
+        </Button>
+        <If when={userAvatar()}>
+          <Button
+            testID="avatar-reset"
+            disabled={busy()}
+            onPress={() => void run("恢复默认", clearUserAvatar)}
+            class="rounded-md bg-control px-3 py-1 active:opacity-70 disabled:opacity-40"
+          >
+            <Text class="text-sm text-foreground">恢复默认</Text>
+          </Button>
+        </If>
+      </View>
+      <If when={error()}>
+        {(e) => <Text testID="avatar-error" class="text-xs text-destructive">{e()}</Text>}
+      </If>
+    </View>
+  );
+}
+
 export function SettingsView() {
   return (
     <View class="flex-1">
     <Toolbar title="设置" />
     <Scroll testID="settings" class="flex-1">
       <View class="gap-8 px-6 py-5">
+        <Section title="我的头像" hint="显示在对话里你说的话旁边，只存在这台电脑上">
+          <AvatarSetting />
+        </Section>
         <Section title="外观模式" hint="浅色 / 深色，或跟着系统切换">
           <Segmented
             class="w-80"

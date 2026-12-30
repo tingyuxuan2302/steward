@@ -1,6 +1,6 @@
 // 一个需求一个入口、一个出口：
 //   - 入口：同一需求只有一条主对话（见 ledger.mainTaskFor），再派活、点「继续」都送进它，不另起会话；
-//   - 出口：某一轮跑完不算需求完成，你点「需求完成」才算，相关的卡片、待办、在等的一起收掉，可以撤回。
+//   - 出口：对话跑完就是跑完，不用你点；这件事做没做完由你点「确认完成」，相关的卡片、待办、在等的一起收掉，可以撤回。
 import type { Task, TaskStatus, WorkspaceRequest } from "@personal-agent/protocol";
 import type { ApprovalWait, Ledger } from "./ledger/ledger.js";
 import { supersedeForNewTurn } from "./decisions.js";
@@ -64,9 +64,20 @@ export const storyTasks = (ledger: Ledger, id: string): Task[] =>
  * 需求完成：卡片作废、待办勾掉、在等的不等了、没过目的算看过。
  * 还有对话在跑就拒绝；设了提醒还没到点的待办留着（多半是到点才做的事，比如发布）。
  */
-export function finishStory(ledger: Ledger, id: string): { kept: number } {
+export function finishStory(
+  ledger: Ledger,
+  id: string,
+  /** 今日页里和这个需求归成一行、但自己不带需求号的（同一 Slack 线程之类），一起收 */
+  extra: { taskIds: string[]; todoIds: string[] } = { taskIds: [], todoIds: [] },
+): { kept: number } {
   const tasks = storyTasks(ledger, id);
-  if (!tasks.length) throw new Error("这个需求还没有对话");
+  const own = new Set(tasks.map((t) => t.id));
+  for (const x of new Set(extra.taskIds)) {
+    const t = own.has(x) ? null : ledger.getTask(x);
+    if (t) tasks.push(t);
+  }
+  if (!tasks.length && !extra.todoIds.length)
+    throw new Error("这个需求还没有对话");
   if (tasks.some((t) => t.status === "queued" || t.status === "running"))
     throw new Error("这个需求还有对话在跑，等它停下再完成");
   const ids = new Set(tasks.map((t) => t.id));
@@ -96,10 +107,13 @@ export function finishStory(ledger: Ledger, id: string): { kept: number } {
       `${x.title}\n${x.detail ?? ""}\n${x.link ?? ""}`,
     );
     const mine =
+      extra.todoIds.includes(x.id) ||
       (x.taskId && ids.has(x.taskId)) ||
       (x.work && ids.has(x.work.taskId)) ||
       // 只提到这一个需求的才算；同时提到别的需求的留给你自己勾
-      (mentioned.length === 1 && mentioned[0] === id);
+      (x.storyId
+        ? x.storyId === id
+        : mentioned.length === 1 && mentioned[0] === id);
     if (!mine) continue;
     if (x.remindAt && !x.remindedAt) {
       kept++;
@@ -120,7 +134,81 @@ export function finishStory(ledger: Ledger, id: string): { kept: number } {
   return { kept };
 }
 
-/** 撤回「需求完成」 */
+/** 不挂需求的一件事：对话算看过、不再等，待办勾掉。每个对话记下自己的快照，撤回时连它的待办一起放回来 */
+function finishLoose(
+  ledger: Ledger,
+  taskIds: string[],
+  todoIds: string[],
+): { kept: number } {
+  const tasks = [...new Set(taskIds)].flatMap((id) => ledger.getTask(id) ?? []);
+  if (tasks.some((t) => t.status === "queued" || t.status === "running"))
+    throw new Error("这件事还有对话在跑，等它停下再完成");
+  const open = ledger
+    .listTodos({ status: "open" })
+    .filter((x) => todoIds.includes(x.id));
+  const todos = open.filter((x) => !x.remindAt || x.remindedAt);
+  // 留了事给你的对话：它的待办这次全收了，就一起记完成，撤回时也一起回来
+  const closed = new Set(todos.map((x) => x.id));
+  const all = ledger.listTodos({ status: "open" });
+  for (const id of new Set(todos.map((x) => x.taskId))) {
+    const t = id && !tasks.some((k) => k.id === id) ? ledger.getTask(id) : null;
+    if (
+      t?.status === "waiting_you" &&
+      all.every((x) => x.taskId !== id || closed.has(x.id))
+    )
+      tasks.push(t);
+  }
+  const waits = ledger.listApprovalWaits();
+  for (const x of todos) ledger.completeTodo(x.id);
+  const closing = tasks.filter(
+    (t) => t.status.startsWith("waiting_") || (t.status === "done" && !t.reviewedAt),
+  );
+  // 待办跟着留下它、做它的对话撤回；都不沾的挂在第一个上
+  const holderOf = (x: (typeof todos)[number]) =>
+    closing.find((t) => t.id === x.taskId) ??
+    closing.find((t) => t.id === x.work?.taskId) ??
+    closing[0];
+  for (const t of closing) {
+    ledger.clearApprovalWaits(t.id);
+    ledger.updateTask(
+      t.id,
+      {
+        status: "done",
+        waitingFor: null,
+        finishedAt: t.finishedAt ?? now(),
+        reviewedAt: now(),
+      },
+      {
+        undo: {
+          status: t.status,
+          waitingFor: t.waitingFor ?? null,
+          finishedAt: t.finishedAt,
+          todoIds: todos.filter((x) => holderOf(x) === t).map((x) => x.id),
+          approvalWaits: waits.filter((w) => w.taskId === t.id),
+        },
+      },
+    );
+  }
+  return { kept: open.length - todos.length };
+}
+
+/** 今日页一行就是一件事：你点「确认完成」，它名下的对话、待办、在等的一起收掉 */
+export function finishThing(
+  ledger: Ledger,
+  thing: { storyId: string | null; taskIds: string[]; todoIds: string[] },
+): { kept: number } {
+  const ids = new Set(thing.taskIds);
+  if (thing.storyId)
+    for (const t of storyTasks(ledger, thing.storyId)) ids.add(t.id);
+  // 点下去的同时它又发了卡片：别把没看过的问题一起作废
+  if (ledger.listDecisions({ status: "pending" }).some((d) => ids.has(d.taskId)))
+    throw new Error("这件事还有要你回话的卡片，先答完再完成");
+  return thing.storyId
+    ? finishStory(ledger, thing.storyId, thing)
+    : finishLoose(ledger, thing.taskIds, thing.todoIds);
+}
+
+/** 撤回需求的「确认完成」 */
 export function reopenStory(ledger: Ledger, id: string): void {
   if (!ledger.stories()[id]?.doneAt) throw new Error("这个需求没有标记完成");
   const undo = ledger.storyUndo<StoryUndo>(id);

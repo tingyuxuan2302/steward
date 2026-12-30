@@ -80,41 +80,56 @@ test('pickMr prefers the open MR, then the most recently updated one', () => {
   })
 })
 
-test('MrCache skips unpushed and trunk branches, fetches in background, and refetches after the TTL', async () => {
+test('MrCache skips detached and trunk branches, fetches in background, and refetches after the TTL', async () => {
   let now = 0
   let state = 'opened'
   const calls: string[][] = []
   let updates = 0
   const c = new MrCache({ now: () => now, onUpdate: () => updates++, glab: async (a) => (calls.push(a), JSON.stringify([raw({ iid: 7, state })])) })
-  expect(c.get('/w', 'feat/a', null)).toBeNull()
-  expect(c.get('/w', 'master', 'origin/master')).toBeNull()
+  expect(c.get('/w', null)).toBeNull()
+  expect(c.get('/w', 'master')).toBeNull()
   expect(calls).toHaveLength(0)
-  expect(c.get('/w', 'feat/a', 'origin/feat/a')).toBeNull()
-  c.get('/w', 'feat/a', 'origin/feat/a') // 在查着，不重复排
+  expect(c.get('/w', 'feat/a')).toBeNull()
+  c.get('/w', 'feat/a') // 在查着，不重复排
   await new Promise((r) => setTimeout(r, 0))
   expect(calls).toEqual([['mr', 'list', '--source-branch', 'feat/a', '--all', '-F', 'json', '-P', '5']])
   expect(updates).toBe(1)
-  expect(c.get('/w', 'feat/a', 'origin/feat/a')?.state).toBe('opened')
+  expect(c.get('/w', 'feat/a')?.state).toBe('opened')
   now = 59_000
-  c.get('/w', 'feat/a', 'origin/feat/a')
+  c.get('/w', 'feat/a')
   expect(calls).toHaveLength(1)
   now = 61_000
   state = 'merged'
-  c.get('/w', 'feat/a', 'origin/feat/a')
+  c.get('/w', 'feat/a')
   await new Promise((r) => setTimeout(r, 0))
   expect(calls).toHaveLength(2)
-  expect(c.get('/w', 'feat/a', 'origin/feat/a')?.state).toBe('merged')
+  expect(c.get('/w', 'feat/a')?.state).toBe('merged')
   // 合并了就不用那么勤：5 分钟内不再查
   now = 61_000 + 4 * 60_000
-  c.get('/w', 'feat/a', 'origin/feat/a')
+  c.get('/w', 'feat/a')
   expect(calls).toHaveLength(2)
+})
+
+test('没有 upstream 的分支（推送没带 -u）也能显示 MR', async () => {
+  const repo = await fakeRepo()
+  const w = new BranchWatcher({
+    paths: () => [repo],
+    onChange: () => {},
+    git: async (a) => (a[0] === 'status' ? '# branch.head feat/a\n' : ''),
+    glab: async () => JSON.stringify([raw({ iid: 534 })]),
+  })
+  await w.tick()
+  await new Promise((r) => setTimeout(r, 0))
+  await w.tick()
+  w.stop()
+  expect(w.items()[0]).toMatchObject({ upstream: null, mr: { iid: 534, state: 'merged' } })
 })
 
 test('MrCache treats glab failures as no MR', async () => {
   const c = new MrCache({ onUpdate: () => {}, glab: async () => { throw new Error('not a gitlab repo') } })
-  c.get('/w', 'feat/a', 'origin/feat/a')
+  c.get('/w', 'feat/a')
   await new Promise((r) => setTimeout(r, 0))
-  expect(c.get('/w', 'feat/a', 'origin/feat/a')).toBeNull()
+  expect(c.get('/w', 'feat/a')).toBeNull()
 })
 
 test('git 失败日志带上耗时、退出码、是否被超时杀掉和 stderr', () => {

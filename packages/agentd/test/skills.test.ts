@@ -34,3 +34,16 @@ test('列出用户级、启用插件和项目级的 skill 与命令；项目级�
   // 不给目录只列用户级
   expect((await listSkills(null, home)).find((s) => s.name === 'deploy')?.description).toBe('用户级 的部署')
 })
+
+test('claude 自带的命令并进清单，同名以磁盘上的为准；问不到就只列磁盘上的', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'skills-home-'))
+  await put(join(home, '.claude', 'skills', 'deploy', 'SKILL.md'), '---\nname: deploy\ndescription: 我的\n---\n')
+  const builtin = async () => [
+    { name: 'goal', description: 'Set a goal', source: 'claude' as const },
+    { name: 'deploy', description: '同名', source: 'claude' as const },
+  ]
+  const list = await listSkills(null, home, builtin)
+  expect(list.map((s) => [s.name, s.source])).toEqual([['deploy', 'user'], ['goal', 'claude']])
+  const failed = await listSkills(null, home, async () => { throw new Error('x') })
+  expect(failed.map((s) => s.name)).toEqual(['deploy'])
+})

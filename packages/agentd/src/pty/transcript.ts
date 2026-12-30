@@ -16,10 +16,20 @@ export const fileSize = (path: string): number => {
   }
 }
 
-/** 要进执行日志的行：主线（不是子 agent）的 user / assistant 消息 */
+/** 终端里会显示、对话也要看得到的系统消息：斜杠命令的输出、压缩完成、API 出错正在重试 */
+const SYSTEM_SHOWN = new Set(['local_command', 'compact_boundary', 'api_error'])
+
+/** 要进执行日志的行：主线（不是子 agent）的 user / assistant 消息，和上面这几种系统消息 */
 export function keepLine(o: Record<string, unknown>): boolean {
   if (o.isSidechain === true) return false
-  return o.type === 'user' || o.type === 'assistant'
+  return o.type === 'user' || o.type === 'assistant' || (o.type === 'system' && SYSTEM_SHOWN.has(String(o.subtype)))
+}
+
+/** /goal 的进展：claude 每次想停下都会核对一遍目标，把结果写进会话日志 */
+export function goalStatusOf(o: Record<string, unknown>): { met: boolean; set: boolean } | null {
+  const a = o.attachment as { type?: unknown; met?: unknown; sentinel?: unknown } | undefined
+  if (o.isSidechain === true || a?.type !== 'goal_status') return null
+  return { met: a.met === true, set: a.sentinel === true }
 }
 
 export class TranscriptTail {
@@ -31,6 +41,7 @@ export class TranscriptTail {
   constructor(
     private onEntry: (message: Record<string, unknown>) => void,
     private intervalMs = 500,
+    private onGoal: (g: { met: boolean; set: boolean }) => void = () => {},
   ) {}
 
   /** 从 offset 开始跟这个文件；换了文件（续跑换了会话）就从新文件的 offset 接着读 */
@@ -67,6 +78,8 @@ export class TranscriptTail {
         if (!line.trim()) continue
         try {
           const o = JSON.parse(line) as Record<string, unknown>
+          const goal = goalStatusOf(o)
+          if (goal) this.onGoal(goal)
           if (keepLine(o)) this.onEntry(o)
         } catch {
           // 坏行跳过

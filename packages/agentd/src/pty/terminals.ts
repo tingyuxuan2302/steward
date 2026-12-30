@@ -1,6 +1,7 @@
 // 任务的伪终端：claude 在里面跑，输出存一段在内存里、整段落盘，客户端打开时先重放再接实时输出。
 import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readSync, rmSync, writeSync } from 'node:fs'
-import { join } from 'node:path'
+import { createRequire } from 'node:module'
+import { dirname, isAbsolute, join } from 'node:path'
 import pty from 'node-pty'
 
 export interface PtyProc {
@@ -14,7 +15,22 @@ export interface PtyProc {
 
 export type PtySpawn = (file: string, args: string[], o: { cwd: string; env: Record<string, string>; cols: number; rows: number }) => PtyProc
 
+/** node-pty 的安装目录：启动时就定下来，之后仓库改名、删掉了才对得出来 */
+const PTY_DIR = dirname(createRequire(import.meta.url).resolve('node-pty/package.json'))
+
+/** 起不来时 node-pty 只会说「posix_spawnp failed.」：按能查到的情况说清楚缺了什么，都对不上返回 null */
+export function spawnProblem(file: string, cwd: string, ptyDir = PTY_DIR): string | null {
+  // 起终端要用装在 node_modules 里的小程序；agentd 自己已经在内存里，目录没了照样跑，只有起新终端会失败
+  if (!existsSync(ptyDir)) return `agentd 的安装目录不在了（${ptyDir}），多半是仓库改名或挪走了：在新位置重新安装 agentd 之后才能起新的会话`
+  if (isAbsolute(file) && !existsSync(file)) return `找不到 ${file}，可能被卸载或正在升级`
+  if (!existsSync(cwd)) return `目录不存在：${cwd}`
+  return null
+}
+
 export const nodePtySpawn: PtySpawn = (file, args, o) => {
+  // 可执行文件、目录不在时 node-pty 不报错，进程只是一声不吭地退出，所以先查
+  const problem = spawnProblem(file, o.cwd)
+  if (problem) throw new Error(problem)
   const p = pty.spawn(file, args, { name: 'xterm-256color', cwd: o.cwd, env: o.env, cols: o.cols, rows: o.rows })
   return {
     pid: p.pid,

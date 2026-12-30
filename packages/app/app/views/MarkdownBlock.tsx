@@ -1,6 +1,7 @@
-import { Clipboard, Text, View, signal } from 'nsh'
+import { Clipboard, Text, View, signal, type PasteEvent } from 'nsh'
 import type { TextViewClasses } from 'nsh/base'
 import { Button, Input, TextView } from 'nsh/base'
+import { linkMarkdown, type MrUrl } from '../links'
 import { MD_CLASSES } from './markdown'
 
 /**
@@ -14,10 +15,12 @@ export function MarkdownBlock(props: {
   testID: string
   classes?: TextViewClasses
   class?: string
+  /** 给了，预览里的「MR !N」也能点 */
+  mrUrl?: MrUrl
   /** 和切换、复制按钮同一行的小标题 */
   label?: string
   /** 给了就能编辑：直接是多行输入框，没有预览态 */
-  edit?: { onChange: (v: string) => void; placeholder?: string; inputTestID?: string }
+  edit?: { onChange: (v: string) => void; onPaste?: (e: PasteEvent) => void; placeholder?: string; inputTestID?: string }
 }) {
   const source = signal(Boolean(props.edit))
   const copied = signal(false)
@@ -48,7 +51,7 @@ export function MarkdownBlock(props: {
         when={source()}
         else={
           <If when={!empty()} else={<Text class="text-sm text-muted-foreground">{props.edit?.placeholder ?? ''}</Text>}>
-            <TextView testID={props.testID} markdown={props.text()} selectable links="open" classes={props.classes ?? MD_CLASSES} />
+            <TextView testID={props.testID} markdown={linkMarkdown(props.text(), props.mrUrl)} selectable links="open" classes={props.classes ?? MD_CLASSES} />
           </If>
         }
       >
@@ -65,6 +68,7 @@ export function MarkdownBlock(props: {
               testID={e().inputTestID ?? `${props.testID}-source`}
               value={props.text()}
               onChange={({ value }) => e().onChange(value)}
+              onPaste={(ev) => e().onPaste?.(ev)}
               multiline
               placeholder={e().placeholder}
               class="min-h-20 rounded-md border border-input bg-background px-3 py-2 font-mono text-sm text-foreground"

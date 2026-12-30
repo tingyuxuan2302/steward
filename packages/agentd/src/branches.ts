@@ -67,8 +67,9 @@ export class MrCache {
 
   constructor(private deps: MrCacheDeps) {}
 
-  get(path: string, branch: string | null, upstream: string | null): MergeRequestInfo | null {
-    if (!branch || !upstream || TRUNKS.has(branch)) return null
+  /** 不看有没有 upstream：推送没带 -u 的分支没有 upstream，但照样可能有 MR */
+  get(path: string, branch: string | null): MergeRequestInfo | null {
+    if (!branch || TRUNKS.has(branch)) return null
     const key = `${path}\0${branch}`
     const hit = this.map.get(key)
     const now = (this.deps.now ?? Date.now)()
@@ -217,7 +218,7 @@ export class BranchWatcher {
             }
             const repo = repoOf.get(p)
             if (repo) b = { ...b, repo }
-            return this.mr && b.exists ? { ...b, mr: this.mr.get(p, b.branch, b.upstream) } : b
+            return this.mr && b.exists ? { ...b, mr: this.mr.get(p, b.branch) } : b
         }).then((all) => all.filter((x): x is BranchStatus => x !== null))
         if (JSON.stringify(next) !== JSON.stringify(this.list)) {
           this.list = next

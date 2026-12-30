@@ -1,7 +1,8 @@
-import { Scroll, Text, View, computed, effect, signal, untracked } from 'nsh'
+import { List, Text, View, computed, effect, signal, untracked } from 'nsh'
 import { Button, DiffView, TitleBar, Tooltip } from 'nsh/base'
 import type { ChangedFile, CommittedChanges, FileDiff } from '../../../protocol/src/index'
 import { getApi } from '../boot'
+import { ActionButton } from './ActionButton'
 import { branches } from '../store'
 import { gitPane, gitPaneShown, gitPanelOpen, setGitPanelOpen } from '../paneWidth'
 import { Disclosure, PaneResizer, TOOLBAR_HEIGHT } from './Chrome'
@@ -233,7 +234,7 @@ function createChanges(path: string) {
         if (my === seq) committedError.set(errText(e))
         return false
       })
-    void Promise.all([work, mine]).then((ok) => {
+    return Promise.all([work, mine]).then((ok) => {
       if (my !== seq) return
       // 有一份没拉到就别判断「文件没了」，免得把正在看的关掉
       if (ok.every(Boolean)) followSelected()
@@ -277,12 +278,13 @@ export function watchChanges(changes: () => Changes | null, viewing: () => boole
 }
 
 /** 工具栏里的小图标按钮，悬停出说明 */
-function IconButton(props: { testID: string; label: string; icon: 'panel-right' | 'refresh-cw'; size?: number; onPress: () => void }) {
+function IconButton(props: { testID: string; label: string; icon: 'panel-right' | 'refresh-cw'; size?: number; onPress: () => Promise<unknown> | void }) {
   return (
-    <Button
+    <ActionButton
+      icon
       testID={props.testID}
       accessibilityLabel={props.label}
-      onPress={props.onPress}
+      onPress={async () => props.onPress()}
       tooltip={
         <Tooltip class="rounded-md border border-border bg-popover px-2 py-1 shadow-md">
           <Text class="text-xs text-popover-foreground">{props.label}</Text>
@@ -291,7 +293,7 @@ function IconButton(props: { testID: string; label: string; icon: 'panel-right' 
       class="h-7 w-7 shrink-0 items-center justify-center rounded-md hover:bg-muted active:bg-muted"
     >
       <Icon name={props.icon} size={props.size ?? 15} />
-    </Button>
+    </ActionButton>
   )
 }
 
@@ -363,66 +365,63 @@ function ChangeList(props: { c: Changes; viewing: boolean; onOpen: (key: string)
     return c.commits ? `${target} · ${c.commits} 个提交` : target
   })
 
+  // 大分支一对比就是几千个文件：只画眼前的行。行会被回收，折叠、选中都记在外面
   return (
-    <Scroll class="flex-1">
-      <View class="gap-px p-1.5">
-        <Each of={rows()} key={(r) => r.key}>
-          {(r) => (
+    <List each={rows()} keyExtractor={(r) => r.key} estimatedItemSize={25} class="flex-1" contentClass="gap-px p-1.5">
+      {(r) => (
+        <If
+          when={r().kind === 'section'}
+          else={
             <If
-              when={r().kind === 'section'}
+              when={r().kind === 'note' ? (r() as Extract<Row, { kind: 'note' }>) : null}
               else={
-                <If
-                  when={r().kind === 'note' ? (r() as Extract<Row, { kind: 'note' }>) : null}
-                  else={
-                    <FileRow
-                      r={r}
-                      selected={props.viewing && r().kind === 'file' && r().key === selected()}
-                      open={!collapsed().has(r().key)}
-                      onPress={() => (r().kind === 'dir' ? toggle(r().key) : props.onOpen(r().key))}
-                    />
-                  }
-                >
-                  {(n) => (
-                    <Text
-                      testID={n().key === 'note:work' ? 'changes-empty' : 'changes-committed-note'}
-                      class={`py-1 pr-2 text-xs ${n().tone === 'error' ? 'text-destructive' : 'text-muted-foreground'}`}
-                      style={{ paddingLeft: 22 }}
-                    >
-                      {n().text}
-                    </Text>
-                  )}
-                </If>
+                <FileRow
+                  r={r}
+                  selected={props.viewing && r().kind === 'file' && r().key === selected()}
+                  open={!collapsed().has(r().key)}
+                  onPress={() => (r().kind === 'dir' ? toggle(r().key) : props.onOpen(r().key))}
+                />
               }
             >
-              <If
-                when={r().key === 'section:work'}
-                else={
-                  <SectionRow
-                    testID="changes-section-committed"
-                    title="已提交的更改"
-                    count={committed()?.base ? (committed()?.files.length ?? null) : null}
-                    sub={committedSub()}
-                    files={committed()?.files ?? []}
-                    open={!collapsed().has('section:committed')}
-                    onPress={() => toggle('section:committed')}
-                  />
-                }
-              >
-                <SectionRow
-                  testID="changes-section-work"
-                  title="更改"
-                  count={files()?.length ?? null}
-                  sub={null}
-                  files={files() ?? []}
-                  open={!collapsed().has('section:work')}
-                  onPress={() => toggle('section:work')}
-                />
-              </If>
+              {(n) => (
+                <Text
+                  testID={n().key === 'note:work' ? 'changes-empty' : 'changes-committed-note'}
+                  class={`py-1 pr-2 text-xs ${n().tone === 'error' ? 'text-destructive' : 'text-muted-foreground'}`}
+                  style={{ paddingLeft: 22 }}
+                >
+                  {n().text}
+                </Text>
+              )}
             </If>
-          )}
-        </Each>
-      </View>
-    </Scroll>
+          }
+        >
+          <If
+            when={r().key === 'section:work'}
+            else={
+              <SectionRow
+                testID="changes-section-committed"
+                title="已提交的更改"
+                count={committed()?.base ? (committed()?.files.length ?? null) : null}
+                sub={committedSub()}
+                files={committed()?.files ?? []}
+                open={!collapsed().has('section:committed')}
+                onPress={() => toggle('section:committed')}
+              />
+            }
+          >
+            <SectionRow
+              testID="changes-section-work"
+              title="更改"
+              count={files()?.length ?? null}
+              sub={null}
+              files={files() ?? []}
+              open={!collapsed().has('section:work')}
+              onPress={() => toggle('section:work')}
+            />
+          </If>
+        </If>
+      )}
+    </List>
   )
 }
 

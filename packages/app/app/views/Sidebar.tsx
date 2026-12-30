@@ -1,10 +1,10 @@
-import { Scroll, Text, View, computed, keymap, openUrl, signal } from 'nsh'
+import { Scroll, Text, View, computed, effect, keymap, openUrl, signal, untracked, type ViewRef } from 'nsh'
 import { AlertDialog, Button, HoverCard, TitleBar } from 'nsh/base'
 import { Menu } from 'nsh/desktop'
 import type { BranchStatus, MergeRequestInfo, TaskStatus } from '../../../protocol/src/index'
 import { getApi } from '../boot'
 import { STATUS_TEXT, formatAgo } from '../format'
-import { backTo, go, route, type PageRoute } from '../nav'
+import { backTo, go, route, viewedWorktree, type PageRoute } from '../nav'
 import { branches, forgetBranch, meegleItems, sidebarGroups, state, trackSidebar, upsertTasks, type SidebarGroup } from '../store'
 import { Icon, type IconColor, type IconName } from './Icon'
 import { SEARCH_KEY, searchOpen } from './GlobalSearch'
@@ -14,7 +14,7 @@ import { todayCount } from './TodayView'
 import { setGitPanelOpen, sidebarPane } from '../paneWidth'
 import { UsageMeter } from './UsageMeter'
 import { ReminderBell } from './Reminders'
-import { Spinner } from './Rows'
+import { Spinner } from './Spinner'
 import { hideRepo, hiddenRepos } from '../hiddenRepos'
 import { TOOLBAR_HEIGHT, PaneResizer } from './Chrome'
 
@@ -73,6 +73,19 @@ const markRemoving = (path: string, on: boolean) => {
 
 const inGroup = (g: SidebarGroup, id: string) => g.tasks.some((t) => t.id === id) || g.history.some((t) => t.id === id)
 
+/** 正在看的对话 / 新对话页落在这一行；从任务历史、搜索打开的已移除对话不在组里，按它所在的 worktree 认 */
+const isCurrent = (g: SidebarGroup): boolean => {
+  const r = route()
+  if (r.name === 'worktree') return r.path === g.path
+  if (r.name !== 'task') return false
+  if (inGroup(g, r.id)) return true
+  const v = viewedWorktree()
+  return !!g.path && v?.taskId === r.id && v.path === g.path
+}
+
+/** 等着滚进视野的那一行（SidebarGroup.key）：行自己滚完就清掉，之后手动滚动、折叠都不会被拽回来 */
+const revealKey = signal<string | null>(null)
+
 /** 右键「删除 worktree」：先确认（有未提交改动明说会丢），删完这一行和里面的任务才从侧边栏拿掉；分支留着 */
 async function removeGroup(g: SidebarGroup): Promise<void> {
   const path = g.path
@@ -122,7 +135,7 @@ function gitMark(b: BranchStatus | null): { kind: 'gone' | 'dirty' } | null {
 }
 
 /** 悬停卡片：任务状态（图标 + 文字，解释行内那个图标）、MR（点了在浏览器打开）、git 状态（点「N 个改动」看改了哪些文件）、任务数 */
-function GroupDetail(props: { k: string; title: string | null; b: BranchStatus | null; status: TaskStatus | null; background: boolean; count: number; onChanges: () => void }) {
+function GroupDetail(props: { k: string; title: string | null; global: boolean; b: BranchStatus | null; status: TaskStatus | null; background: boolean; count: number; onChanges: () => void }) {
   return (
     <View testID={`side-detail-${props.k}`} class="gap-1.5">
       {/* 行里的需求名多半被截断：这里给全 */}
@@ -135,7 +148,7 @@ function GroupDetail(props: { k: string; title: string | null; b: BranchStatus |
           </View>
         )}
       </If>
-      <If when={props.b} else={<Text class="text-[11px] text-muted-foreground">git 状态还没拿到</Text>}>
+      <If when={props.b} else={<Text class="text-[11px] text-muted-foreground">{props.global ? '全局任务，不挂 worktree' : 'git 状态还没拿到'}</Text>}>
         {(b) => (
           <View testID={`side-branch-${props.k}`} class="flex-row flex-wrap items-center gap-x-2 gap-y-1">
             <If when={b().mr}>
@@ -176,15 +189,20 @@ function GroupItem(props: { g: () => SidebarGroup }) {
     return b?.exists && b.branch ? b.branch : props.g().branch
   }
   const isStory = () => props.g().storyId !== null
+  /** 不挂 worktree 和需求的全局任务：没有分支、MR、git 状态可看 */
+  const isGlobal = () => isLoose(props.g())
   const title = () => (isStory() ? props.g().title : (branch() ?? props.g().title))
-  const active = () => {
-    const r = route()
-    return (r.name === 'task' && inGroup(props.g(), r.id)) || (r.name === 'worktree' && r.path === props.g().path)
-  }
+  const active = () => isCurrent(props.g())
+  let row: ViewRef | undefined
+  effect(() => {
+    if (revealKey() !== key()) return
+    row?.reveal({ vertical: 'nearest' })
+    untracked(() => revealKey.set(null))
+  })
   const taskStatus = () => groupStatus(props.g().tasks)
   const bgWait = () => groupBackground(props.g().tasks)
   const count = () => props.g().tasks.length
-  const look = () => mrLook(status()?.mr)
+  const look = () => (isGlobal() ? { icon: 'message-circle' as const, color: 'muted-foreground' as const } : mrLook(status()?.mr))
   const mark = () => gitMark(status())
   const deleting = () => removing().has(props.g().path ?? '')
   const open = () => {
@@ -205,6 +223,7 @@ function GroupItem(props: { g: () => SidebarGroup }) {
       trigger={
         <Button
           testID={`side-group-${key()}`}
+          ref={(v: ViewRef) => (row = v)}
           onPress={() => open()}
           onContextMenu={(e) => {
             if (deleting() || !props.g().path) return
@@ -256,7 +275,7 @@ function GroupItem(props: { g: () => SidebarGroup }) {
         </Button>
       }
     >
-      <GroupDetail k={key()} title={isStory() ? title() : null} b={status()} status={taskStatus()} background={bgWait()} count={count()} onChanges={() => {
+      <GroupDetail k={key()} title={isStory() || isGlobal() ? title() : null} global={isGlobal()} b={status()} status={taskStatus()} background={bgWait()} count={count()} onChanges={() => {
           setGitPanelOpen(true)
           open()
         }} />
@@ -271,11 +290,15 @@ interface RepoSection {
   busy: number
 }
 
+/** 全局任务（不挂 worktree 和需求）：不属于哪个项目，不进树，平铺在项目上面 */
+const isLoose = (g: SidebarGroup) => !g.path && !g.storyId
+
 /** 右键移除了的项目不出现（见 hiddenRepos） */
 function repoSections(groups: SidebarGroup[]): RepoSection[] {
   const map = new Map<string, RepoSection>()
   const hidden = hiddenRepos()
   for (const g of groups) {
+    if (isLoose(g)) continue
     const repo = g.repo || '其他'
     if (hidden.has(repo)) continue
     let s = map.get(repo)
@@ -291,6 +314,12 @@ function repoSections(groups: SidebarGroup[]): RepoSection[] {
 
 /** 折叠起来的项目；只在本次会话里记着 */
 const collapsed = signal<ReadonlySet<string>>(new Set())
+const expandRepo = (repo: string) => {
+  if (!collapsed().has(repo)) return
+  const next = new Set(collapsed())
+  next.delete(repo)
+  collapsed.set(next)
+}
 const toggleRepo = (repo: string) => {
   const next = new Set(collapsed())
   if (next.has(repo)) next.delete(repo)
@@ -337,7 +366,19 @@ function RepoItem(props: { s: () => RepoSection }) {
 export function Sidebar() {
   const groups = computed(() => sidebarGroups())
   const sections = computed(() => repoSections(groups()))
-  const visible = computed(() => sections().flatMap((s) => s.groups))
+  const loose = computed(() => groups().filter(isLoose))
+  const visible = computed(() => [...loose(), ...sections().flatMap((s) => s.groups)])
+  // 切进一条对话（不管从哪进的）：展开它所在的项目，把那一行滚进视野；侧边栏里没有对应的行就不动
+  const currentKey = computed(() => visible().find(isCurrent)?.key ?? null)
+  effect(() => {
+    route()
+    const key = currentKey()
+    untracked(() => {
+      const section = key === null ? undefined : sections().find((s) => s.groups.some((g) => g.key === key))
+      if (section) expandRepo(section.repo)
+      revealKey.set(key)
+    })
+  })
   const busyCount = computed(() => visible().reduce((n, g) => n + g.tasks.filter((t) => t.status === 'queued' || t.status === 'running').length, 0))
   // 连接状态只在出错时露出，正常/未接入都不占侧边栏
   const connErrors = computed(() => {
@@ -355,7 +396,7 @@ export function Sidebar() {
       {/* 和主区域的工具栏等高；左边让给系统的红绿灯，空白处可以拖动窗口 */}
       <TitleBar class="-mx-3 items-center" style={{ height: TOOLBAR_HEIGHT }}>
         <View class="flex-1" />
-        <View class="pr-3">
+        <View class="pr-4">
           <ReminderBell />
         </View>
       </TitleBar>
@@ -386,6 +427,13 @@ export function Sidebar() {
           <Text class="px-2 pb-1 text-[11px] font-semibold text-muted-foreground">{busyCount() > 0 ? `任务 · 正在做 ${busyCount()}` : '任务'}</Text>
           <Scroll class="flex-1">
             <View class="gap-1.5 pb-2">
+              <If when={loose().length > 0}>
+                <View testID="side-loose" class="gap-0.5">
+                  <Each of={loose()} key={(g) => g.key}>
+                    {(g) => <GroupItem g={g} />}
+                  </Each>
+                </View>
+              </If>
               <Each of={sections()} key={(s) => s.repo}>
                 {(s) => <RepoItem s={s} />}
               </Each>

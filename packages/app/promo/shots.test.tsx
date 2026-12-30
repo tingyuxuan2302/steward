@@ -237,7 +237,7 @@ test('04 对话', async () => {
 })
 
 test('05 护栏', async () => {
-  // 终端画面要它弹了框等你时才拉得出来
+  // 它弹了没有编号选项的框时，画面直接展开在对话里
   const t = { ...tExport, terminalDialog: { from: null, text: '要继续吗？', at: at(-1) } }
   const app = await start('dark', {
     [`GET ${B}/tasks?status*`]: { body: [t, tRefund, tSlack] },
@@ -245,7 +245,7 @@ test('05 护栏', async () => {
     [`GET ${B}/tasks/export`]: { body: { task: t, actions: [], transcriptTotal: chat.length, terminal: { alive: true } } },
   })
   await app.press(`id:side-group-${W_EXPORT.path}`)
-  await app.press('id:chat-dialog-terminal')
+  await app.waitFor('id:chat-screen')
   await app.waitUntil(() => app.texts().some((t) => t.includes('禁止推送到受保护分支')))
   await shot(app, '05-guard')
 })

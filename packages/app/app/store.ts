@@ -1,6 +1,8 @@
+import { mrResolver, type MrUrl } from "./links";
 import { computed, signal } from "nsh";
 import {
   UNKNOWN_RESULT_MARK,
+  isShelved,
   type ActivityItem,
   type AgentState,
   type BranchStatus,
@@ -12,13 +14,14 @@ import {
   type TaskStatus,
   type Todo,
   type MeegleItem,
+  type MeegleWork,
   type TerminalInfo,
   type TerminalSession,
   type TranscriptEntry,
 } from "../../protocol/src/index";
-import { unhideForNewTasks } from "./hiddenRepos";
+import { hiddenRepos, unhideForNewTasks } from "./hiddenRepos";
 import { ApiError, type Api } from "./net/api";
-import { storyIdOf } from "./todoGroups";
+import { featureWorktreeOf, originOfTodo, storyIdOf } from "./todoGroups";
 import { workerOf } from "./things";
 import { awaitingReview, eventPhase, isToday, promptTitle, todayKey } from "./format";
 import { loginNotices, noticeFor, type Notice } from "./notify";
@@ -54,6 +57,19 @@ export function forgetBranch(path: string): void {
   branches.set(next);
 }
 
+/** 任务所在仓库里随便一个 MR 的网址，用来拼出别的编号；自己这个 worktree 没有就找同仓库的，都没有是 null */
+export function repoMrUrl(t: Pick<Task, "workspace" | "cwd"> | null | undefined): string | null {
+  if (!t) return null;
+  const own = branches().get(t.workspace?.path ?? t.cwd);
+  if (own?.mr) return own.mr.url;
+  const repo = own?.repo ?? t.workspace?.repo;
+  if (!repo) return null;
+  for (const b of branches().values()) if (b.repo === repo && b.mr) return b.mr.url;
+  return null;
+}
+/** 对话之外（卡片、标题、待办结果）提到的 MR 编号：按任务所在仓库拼网址 */
+export const taskMrUrl = (taskId: string): MrUrl => mrResolver([], repoMrUrl(tasks().get(taskId)));
+
 /** agentd 记着的需求：名字、你有没有点过「需求完成」 */
 export const setStories = (stories: Record<string, StoryInfo>) =>
   state.update((s) => (s ? { ...s, stories } : s));
@@ -70,6 +86,17 @@ export const storyOf = (
 ): string | null => {
   const id = storyIdOf(t);
   return id && storyTitle(id) ? id : null;
+};
+
+/** 「排期」派出去的任务（键是 meegle-schedule:<id>，和开发任务分开）排的是哪个需求 */
+const scheduledStoryOf = (t: Pick<Task, "objectKey">): string | null =>
+  t.objectKey?.match(/^meegle-schedule:(\d+)$/)?.[1] ?? null;
+/** 平铺在侧边栏里的对话叫什么：排期任务的首行是写给 agent 的，只取需求名 */
+const looseTitle = (t: Task): string => {
+  const id = scheduledStoryOf(t);
+  if (!id) return promptTitle(t.prompt);
+  const name = storyTitle(id) ?? t.prompt.split("\n")[0].match(/「(.+)」的「/)?.[1] ?? `需求 ${id}`;
+  return `排期 · ${name}`;
 };
 
 const isBusy = (t: Task) => t.status === "queued" || t.status === "running";
@@ -160,7 +187,34 @@ export function dropTodo(id: string): void {
 const keepsWorking = (d: Decision) =>
   d.answer?.action === "instruct" || d.answer?.action === "develop";
 
+/** 卡片上写到一半的内容：行重建、切页再回来都还在；卡片收掉就清 */
+export interface DecisionDraft {
+  text: string;
+  answers: string[];
+  hold: string;
+}
+export const decisionDrafts = new Map<string, DecisionDraft>();
+
+/** 卡片的提交状态：放在这里而不是卡片里，收起再展开、换到对话里看同一张卡，都还是「处理中」，不能重复点 */
+export interface DecisionSubmit {
+  /** 正在提交的操作；null 表示上次失败了，可以再点 */
+  action: "send" | "instruct" | "dismiss" | "develop" | null;
+  /** 确认后要新开 worktree（要等一会儿） */
+  creating?: boolean;
+  error?: string;
+}
+export const decisionSubmits = signal<Map<string, DecisionSubmit>>(new Map());
+export function setDecisionSubmit(id: string, s: DecisionSubmit | null): void {
+  decisionSubmits.update((m) => {
+    const next = new Map(m);
+    if (s) next.set(id, s);
+    else next.delete(id);
+    return next;
+  });
+}
+
 function upsertDecision(d: Decision): void {
+  if (d.status !== "pending") decisionDrafts.delete(d.id);
   decisions.update((list) => {
     const rest = list.filter((x) => x.id !== d.id);
     return d.status === "pending"
@@ -198,7 +252,10 @@ export const followingDecisions = computed(() => {
       latest.set(workerOf(d), d);
   }
   return [...latest.values()].filter((d) => {
-    const st = tasks().get(workerOf(d))?.status;
+    const worker = tasks().get(workerOf(d));
+    // 弹了确认框停着等你：已经在「待你处理」里单列一行「等你确认」，不再算它在做
+    if (worker?.pendingConfirm) return false;
+    const st = worker?.status;
     // 刚点完、任务的推送还没到：本地还是 waiting_decision 或压根没这个任务，也算在继续
     return (
       st === undefined ||
@@ -217,6 +274,8 @@ export function resetStore(): void {
   sidebarIds.set(new Set());
   branches.set(new Map());
   decisions.set([]);
+  decisionDrafts.clear();
+  decisionSubmits.set(new Map());
   instructed.set([]);
   closedDecisions.set([]);
   todos.set([]);
@@ -298,7 +357,21 @@ export function setNoticeSink(sink: ((n: Notice) => void) | null): void {
   noticeSink = sink;
 }
 
+/**
+ * 正在拉的快照各记一份「拉的过程中推来了什么」：推送比快照新，快照落地时不能把它们盖回旧的，
+ * 否则刚弹出的卡片会消失、刚答完的又冒出来
+ */
+interface Pushed {
+  decisions: Map<string, Decision>;
+  tasks: Set<string>;
+}
+const loading = new Set<Pushed>();
+
 export function applyStream(m: StreamMessage): void {
+  for (const p of loading) {
+    if (m.type === "decision") p.decisions.set(m.decision.id, m.decision);
+    else if (m.type === "task") p.tasks.add(m.task.id);
+  }
   if (noticeSink) {
     const prev =
       m.type === "task"
@@ -351,6 +424,16 @@ function removeTask(id: string): void {
 
 /** 拉一次全量快照：状态、最近流水、进行中的任务；本地以为还在跑、服务端已不在跑的任务逐个对齐。 */
 export async function loadSnapshot(api: Api): Promise<void> {
+  const pushed: Pushed = { decisions: new Map(), tasks: new Set() };
+  loading.add(pushed);
+  try {
+    await pullSnapshot(api, pushed);
+  } finally {
+    loading.delete(pushed);
+  }
+}
+
+async function pullSnapshot(api: Api, pushed: Pushed): Promise<void> {
   const [
     s,
     acts,
@@ -384,21 +467,27 @@ export async function loadSnapshot(api: Api): Promise<void> {
   if (events) calendarEvents.set(events);
   if (meegle) meegleItems.set(meegle);
   if (branchList) setBranches(branchList);
-  decisions.set(pending);
+  decisions.set(pending.filter((d) => !pushed.decisions.has(d.id)));
   const runningIds = new Set(running.map((t) => t.id));
   instructed.set(
     (answered ?? []).filter(
       (d) => keepsWorking(d) && runningIds.has(workerOf(d)),
     ),
   );
+  for (const d of pushed.decisions.values()) upsertDecision(d);
   todos.set([...open].sort(byDue));
   // 出错或中断那一栏要知道任务现在的状态（后来做完了就不再显示）和名字：先补拉本地还没有的，再放流水，免得列表先多后少
   const known = new Set([...tasks().keys(), ...running.map((t) => t.id)]);
+  // 待办是哪个对话留的也要知道（可能早从侧边栏移除了）：靠它的 worktree 认出同一件事
+  for (const t of [...(side ?? []), ...unreviewed]) known.add(t.id);
   const missing = [
     ...new Set(
-      [...acts, ...failures]
-        .filter((a) => needsLook(a) && a.taskId && !known.has(a.taskId))
-        .map((a) => a.taskId!),
+      [
+        ...[...acts, ...failures].filter(needsLook).map((a) => a.taskId),
+        ...open.flatMap((t) => [t.taskId, t.work?.taskId]),
+        // 发卡的对话可能已从侧边栏移除：知道移除了才不列出来
+        ...pending.map((d) => d.taskId),
+      ].filter((id): id is string => !!id && !known.has(id)),
     ),
   ];
   const fetched = await Promise.all(
@@ -409,12 +498,14 @@ export async function loadSnapshot(api: Api): Promise<void> {
       ),
     ),
   );
-  upsertTasks([
-    ...unreviewed,
-    ...(side ?? []),
-    ...running,
-    ...fetched.filter((t): t is Task => t !== null),
-  ]);
+  upsertTasks(
+    [
+      ...unreviewed,
+      ...(side ?? []),
+      ...running,
+      ...fetched.filter((t): t is Task => t !== null),
+    ].filter((t) => !pushed.tasks.has(t.id)),
+  );
   sidebarIds.set(
     new Set(
       [...(side ?? []), ...running]
@@ -450,6 +541,7 @@ export function dropDecision(
   followUp?: { action: "instruct" | "develop"; text: string },
 ): void {
   const d = decisions().find((x) => x.id === id);
+  decisionDrafts.delete(id);
   decisions.update((list) => list.filter((x) => x.id !== id));
   if (d && followUp)
     upsertDecision({
@@ -470,10 +562,31 @@ export const activeEvents = computed(() =>
 export const WAIT_NUDGE_MS = 12 * 60 * 60_000;
 /** 从什么时候开始等的：停下来的那一刻（老数据没有就用创建时间） */
 export const waitingSince = (t: Task) => t.finishedAt ?? t.createdAt;
+/** 从侧边栏移除了的对话：你不要了，它留下的事不再列进「待你处理」；又跑起来会自动放回来 */
+const isRemoved = (id: string) => !!tasks().get(id)?.dismissedAt;
+/** 要你回话的卡片，发卡的对话已移除的不算 */
+export const openDecisions = () =>
+  decisions().filter((d) => !isRemoved(d.taskId));
+/**
+ * 待办背后的对话（记下它的、替你做它的）都移除了：跟着不显示，搜索里还能找到。
+ * 还有一个留着、或是你手动加的，照常显示
+ */
+export const isOrphanTodo = (t: Todo): boolean => {
+  const origin = originOfTodo(t, (id) => tasks().get(id));
+  return (
+    !!origin && isRemoved(origin) && (!t.work || isRemoved(t.work.taskId))
+  );
+};
+/**
+ * 待办已经交给一个对话在做，那个对话停下来发了卡片问你：你要做的就是答卡片，待办不再单列一项。
+ * 只是先不列、没有勾掉：卡片答完，待办跟着执行状态照常回来
+ */
+export const isAskedByCard = (t: Todo): boolean =>
+  !!t.work && openDecisions().some((d) => d.taskId === t.work!.taskId);
 /** 停下来等别人回话的任务（不算做完）：等得最久的在前，都放进「待你处理」 */
 export const waitingTasks = () =>
   [...tasks().values()]
-    .filter((t) => t.status === "waiting_reply")
+    .filter((t) => t.status === "waiting_reply" && !t.dismissedAt)
     .sort((a, b) => waitingSince(a).localeCompare(waitingSince(b)));
 /** claude 在终端里弹了确认框、等你点头的任务（先弹的在前） */
 export const confirmTasks = () =>
@@ -498,19 +611,36 @@ export const slackWorking = () => {
     )
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 };
+/**
+ * 你开的、正在排队或在跑的对话，收哪些和侧边栏一致：没被移除的都算，不挂 worktree 和需求的全局任务也一样。
+ * 弹了确认框、发了卡片等你决定的，已经在「待你处理」里。
+ */
+export const runningChats = () => {
+  const asking = new Set(decisions().map((d) => d.taskId));
+  return busyTasks().filter(
+    (t) =>
+      t.source !== "slack" &&
+      !t.dismissedAt &&
+      !t.pendingConfirm &&
+      !asking.has(t.id),
+  );
+};
 /** 等太久、该你去催一下的 */
 export const waitedTooLong = (t: Task) =>
   clock().getTime() - new Date(waitingSince(t)).getTime() >= WAIT_NUDGE_MS;
 
 /**
  * 侧边栏的一行：有需求号的是一个需求（title 是需求名），没有的是一个 worktree（title 是分支名）。
- * 没指定 worktree、也认不出需求的任务不进侧边栏；没有任务的 worktree 也有一行。
+ * 没指定 worktree、也认不出需求的是全局任务，一条一行，平铺在项目树上面（Slack 消息在今日页另有一栏，不进）；
+ * 其中的排期任务，需求已经有一行的就并进那一行；
+ * 没有任务的 worktree 也有一行。
  */
 export interface SidebarGroup {
   key: string;
   title: string;
+  /** 全局任务不属于哪个项目，是空的 */
   repo: string;
-  /** 需求还在出计划、没建 worktree 时是 null */
+  /** 需求还在出计划、没建 worktree 时是 null；全局任务也是 null */
   path: string | null;
   branch: string | null;
   storyId: string | null;
@@ -552,12 +682,17 @@ export function sidebarGroups(): SidebarGroup[] {
   };
   /** 还没建 worktree 的需求对话，等 worktree 那几行都有了再归 */
   const homeless: Task[] = [];
+  /** 全局任务：等需求那几行都有了，才知道排期任务能不能并进去 */
+  const loose: Task[] = [];
   for (const id of sidebarIds()) {
     const t = all.get(id);
     if (!t || t.dismissedAt) continue;
     const w = t.workspace;
     if (!w) {
       if (storyOf(t)) homeless.push(t);
+      // 全局任务没有 worktree 可删：了结了就不占行，和还在出计划的需求一样
+      else if (t.source !== "slack" && (isBusy(t) || t.status.startsWith("waiting_") || awaitingReview(t)))
+        loose.push(t);
       continue;
     }
     add({ key: w.path, path: w.path, branch: w.branch, repo: w.repo, storyId: storyOf(t) }).tasks.push(t);
@@ -580,6 +715,18 @@ export function sidebarGroups(): SidebarGroup[] {
     else if (!storyDoneAt(id) && !superseded(t) && (isBusy(t) || t.status.startsWith("waiting_") || awaitingReview(t)))
       add({ key: `story:${id}`, path: null, branch: null, repo: t.cwd.split("/").pop() ?? "", storyId: id }).tasks.push(t);
   }
+  const rows = [...groups.values()];
+  for (const t of loose) {
+    const id = scheduledStoryOf(t);
+    // 需求所在的项目被隐藏了就不并，不然这条对话会跟着看不见
+    const home = id && rows.find((g) => g.storyId === id && !hiddenRepos().has(g.repo));
+    if (home) home.tasks.push(t);
+    else {
+      const g = add({ key: `task:${t.id}`, path: null, branch: null, repo: "", storyId: null });
+      g.title = looseTitle(t);
+      g.tasks.push(t);
+    }
+  }
   for (const g of groups.values()) {
     for (const t of g.tasks) {
       const at = lastTouched(t);
@@ -588,7 +735,8 @@ export function sidebarGroups(): SidebarGroup[] {
     const st = g.storyId ? storyTasks(g.storyId) : null;
     if (st?.main) {
       const mine = new Set(g.tasks);
-      g.tasks = st.open.filter((t) => mine.has(t));
+      // 排期任务不算需求自己的对话（storyTasks 里没有），接在后面
+      g.tasks = [...st.open.filter((t) => mine.has(t)), ...g.tasks.filter(scheduledStoryOf)];
       g.history = st.history.filter((t) => mine.has(t));
     } else g.tasks.sort(byNewest);
   }
@@ -602,17 +750,16 @@ export const busyTasks = () =>
 
 /** 网络 / 连通性失败（被网关拦、代理、超时等）：不是要你处理的事，只留在对应任务和会话的流水里 */
 const NETWORK_ERROR =
-  /Request blocked before it reached|network this request came from|reply came from a network proxy|couldn't load your organization's settings|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|fetch failed|socket hang up|Connection error/i;
+  /Request blocked before it reached|network this request came from|reply came from a network proxy|couldn't load your organization's settings|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|fetch failed|socket hang up|Connection (?:error|lost|dropped|closed)|Can't reach the API server|computer went to sleep|response (?:stalled|stopped arriving)|response never arrived|拉不到组织配置/i;
 export const isNetworkError = (text: string) => NETWORK_ERROR.test(text);
 
 /**
- * 这条流水要不要你看：任务失败（网络错误除外）、被护栏拦截、agentd 中断时对外动作结果未知。
- * 单次工具调用失败（参数不对、超时）agent 会自己换法重试，只留在任务流水里。
+ * 这条流水要不要你看：任务失败（网络错误除外）、agentd 中断时对外动作结果未知。
+ * 单次工具调用失败（参数不对、超时）、被护栏拦截，agent 会自己换法重试，只留在任务流水里；真卡住了它会来问你。
  */
 const needsLook = (a: ActivityItem) =>
   !a.dismissed &&
   ((a.kind === "task_failed" && !isNetworkError(a.text)) ||
-    a.kind === "blocked" ||
     (a.kind === "action_failed" && a.text.includes(UNKNOWN_RESULT_MARK)));
 
 /** 任务后来做完、取消了，或者又重新跑起来了：之前的失败不用你再管 */
@@ -632,6 +779,12 @@ const resolved = (taskId: string | null) => {
   );
 };
 
+/** 失败过、但任务后来又续上了（比如重启后接着跑，现在停下来等你回话或等别人回复）：那次失败已经过去了 */
+const recovered = (a: ActivityItem) => {
+  const t = a.taskId ? tasks().get(a.taskId) : undefined;
+  return a.kind === "task_failed" && !!t && t.status !== "failed";
+};
+
 /** 任务失败了还没处理：一直留着，隔天也不消失；从侧边栏移除了的算你不要了 */
 const stillFailed = (a: ActivityItem) => {
   const t = a.taskId ? tasks().get(a.taskId) : undefined;
@@ -642,7 +795,7 @@ const stillFailed = (a: ActivityItem) => {
 export const todayAttention = () => {
   const seen = new Set<string>();
   return activity().filter((a) => {
-    if (!needsLook(a) || (!isToday(a.at) && !stillFailed(a)) || resolved(a.taskId)) return false;
+    if (!needsLook(a) || (!isToday(a.at) && !stillFailed(a)) || recovered(a) || resolved(a.taskId)) return false;
     if (!a.taskId) return true;
     if (seen.has(a.taskId)) return false;
     seen.add(a.taskId);
@@ -657,12 +810,21 @@ export const taskName = (t: Task) =>
     .replace(/[：:，,。\s]+$/, "")
     .trim();
 
+/** 结果未知的是哪类操作：流水文案以「工具名: 」开头；英文开头的带个空格，直接接在「有个」后面 */
+function actionLabel(text: string): string {
+  const tool = text.split(":", 1)[0];
+  if (tool === "Bash") return "命令";
+  if (tool.startsWith("mcp__claude-in-chrome__")) return "浏览器操作";
+  if (/slack/i.test(tool)) return " Slack 操作";
+  if (tool.startsWith("mcp__agent__")) return " Steward 操作";
+  const server = tool.match(/^mcp__(.+?)__/)?.[1];
+  return server ? ` ${server} 操作` : "对外操作";
+}
+
 /** 出错的原因，说人话：不带工具名和参数 JSON */
 export function attentionReason(a: ActivityItem): string {
-  if (a.kind === "blocked")
-    return `被拦截：${a.text.match(/（已拦截：(.*)）$/s)?.[1] ?? a.text}`;
   if (a.kind === "action_failed")
-    return "agentd 重启时有个对外操作还没返回，不确定生效没有";
+    return `agentd 重启时有个${actionLabel(a.text)}还没返回，不确定生效没有`;
   return a.text;
 }
 
@@ -675,7 +837,7 @@ export function attentionText(a: ActivityItem): string {
 /**
  * 做完了等你过目的任务（新的在前）：你看过点确认才进「已完成」。
  * 待办交给它做的那次执行不算，那条待办本身已在「待你处理」里；
- * 需求的附属对话、被接手的旧会话、主对话又在跑的，也不用你看。
+ * 需求的附属对话、被接手的旧会话、从侧边栏移除了的、主对话又在跑的，也不用你看。
  */
 export const reviewTasks = () => {
   const work = new Set(
@@ -685,7 +847,7 @@ export const reviewTasks = () => {
   );
   return [...tasks().values()]
     .filter((t) => {
-      if (!awaitingReview(t) || work.has(t.id) || t.side || superseded(t))
+      if (!awaitingReview(t) || t.dismissedAt || work.has(t.id) || t.side || superseded(t))
         return false;
       const story = storyOf(t);
       const main = story ? mainTaskOf(story) : null;
@@ -709,12 +871,22 @@ export const todayDoneCount = () => {
   }).length;
 };
 
-/** 今天该做的待办：没定截止日、今天截止、已逾期；以后才截止的先收起来 */
-export const todayTodos = () =>
-  todos().filter((t) => !t.due || t.due <= todayKey());
+/**
+ * 留下这条待办的对话停在「待你跟进」，功能 worktree 里的活等着你接：截止日是最晚哪天，不是哪天才开始，现在就该看到。
+ * 没有 worktree 的（Slack 里说的「12/28 发布」）只是记个日子，不算
+ */
+const isHandedBack = (t: Todo): boolean =>
+  [originOfTodo(t, (id) => tasks().get(id)), t.work?.taskId].some((id) => {
+    const task = id ? tasks().get(id) : undefined;
+    return task?.status === "waiting_you" && !!featureWorktreeOf(task);
+  });
+const isLater = (t: Todo) =>
+  !!t.due && t.due > todayKey() && !isHandedBack(t);
+/** 今天该做的待办：没定截止日、今天截止、已逾期，和活已经交回你手上的；其余以后才截止的先收起来 */
+export const todayTodos = () => todos().filter((t) => !isLater(t));
 /** 以后才截止的待办 */
 export const laterTodos = () =>
-  todos().filter((t) => !!t.due && t.due > todayKey());
+  todos().filter((t) => isLater(t) && !isOrphanTodo(t));
 
 /** Meegle 里今天就该处理的：缺陷、漏排期全算；未提测算前端排期覆盖今天的（开始日 ≤ 今天）和已逾期的；已提测的不用你再动手，不算 */
 export const todayMeegle = () =>
@@ -739,7 +911,7 @@ function mentionsUrl(prompt: string, url: string): boolean {
 }
 export const meegleWork = (
   i: MeegleItem,
-): { taskId: string; status: TaskStatus } | null => {
+): MeegleWork | null => {
   const key = `meegle:${i.id}`;
   // 都看挂在 meegle:<id> 上的任务；缺陷再看「让它修」的提示词里有没有它的链接（一次派多条时没有 objectKey）
   const mine = (t: Task) =>
@@ -747,7 +919,13 @@ export const meegleWork = (
   const seen = [...tasks().values()]
     .filter(mine)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
-  return seen ? { taskId: seen.id, status: seen.status } : (i.work ?? null);
+  return seen
+    ? {
+        taskId: seen.id,
+        status: seen.status,
+        ...(isShelved(seen) ? { shelved: true } : {}),
+      }
+    : (i.work ?? null);
 };
 /** 这条缺陷已经派给它修、还没了结（排队、在跑、等你决定或等人回复）：不能再派一次 */
 export const bugFixActive = (i: MeegleItem): boolean => {

@@ -1,3 +1,5 @@
+import type { QueuedFor } from '../../protocol/src/index'
+
 const pad = (n: number) => String(n).padStart(2, '0')
 
 /** 只显示 HH:mm（已经按天分组时用） */
@@ -145,9 +147,8 @@ export const STATUS_TEXT: Record<string, string> = {
   cancelled: '已取消',
 }
 
-/** 做完了、你还没确认完成（老版本 agentd 没有 reviewedAt，按确认过算） */
+/** 做完了、它所属的那件事你还没确认完成（老版本 agentd 没有 reviewedAt，按确认过算） */
 export const awaitingReview = (t: { status: string; reviewedAt?: string | null }) => t.status === 'done' && t.reviewedAt === null
-/** 任务状态文案：做完了你还没确认的显示「待你处理」 */
 /** 在跑、但这一轮说完了在等后台活（监听、后台命令）回来 */
 export const waitingBackground = (t: { status: string; waitingBackground?: string | null }) => t.status === 'running' && !!t.waitingBackground
 
@@ -155,8 +156,36 @@ export const waitingBackground = (t: { status: string; waitingBackground?: strin
 export const reopenLabel = (t: { undoStatus?: string | null }) =>
   `退回${t.undoStatus === 'waiting_reply' || t.undoStatus === 'waiting_you' ? STATUS_TEXT[t.undoStatus] : '待你处理'}`
 
-export const taskStatusText = (t: { status: string; reviewedAt?: string | null; waitingBackground?: string | null }) =>
-  awaitingReview(t) ? '待你处理' : waitingBackground(t) ? '等后台' : STATUS_TEXT[t.status]
+type Queued = { objectKey?: string | null; queuedFor?: QueuedFor | null }
+
+/** 排队的任务在等什么；还没判定、或老版本 agentd 没给时为 null */
+export function queuedReason(t: Queued): string | null {
+  switch (t.queuedFor) {
+    case 'paused':
+      return '已暂停，恢复后开跑'
+    case 'asleep':
+      return '等电脑唤醒'
+    case 'same_object':
+      return t.objectKey?.startsWith('slack:') ? '等同一会话的上一个任务' : '等同一件事的上一个任务'
+    case 'limit':
+      return '同时执行的任务已达上限'
+    case 'compacting':
+      return '正在压缩上下文'
+    default:
+      return null
+  }
+}
+
+/** 排队状态文案：带上原因；在压缩的其实已经轮到它了，不再说「排队」 */
+export function queuedText(t: Queued): string {
+  const why = queuedReason(t)
+  if (!why) return STATUS_TEXT.queued
+  return t.queuedFor === 'compacting' ? why : `${STATUS_TEXT.queued} · ${why}`
+}
+
+/** 对话的状态文案：跑完就是「已完成」，要你确认的是它所属的那件事，不是对话 */
+export const taskStatusText = (t: { status: string; waitingBackground?: string | null } & Queued) =>
+  waitingBackground(t) ? '等后台' : t.status === 'queued' ? queuedText(t) : STATUS_TEXT[t.status]
 
 const WEEK = ['日', '一', '二', '三', '四', '五', '六']
 

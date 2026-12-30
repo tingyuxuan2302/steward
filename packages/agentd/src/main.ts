@@ -104,11 +104,17 @@ async function runDaemon(): Promise<void> {
   // 上次被重启打断的任务：重新排队、续同一个 claude 会话（队列建好后入队）
   const recoveryFile = join(paths.root, 'recovery.json')
   const recovered = recoverTasks(ledger, recoveryFile)
-  if (recovered.gaveUp.length) console.log(`[agentd] ${recovered.gaveUp.length} 个任务连续 ${MAX_RESUMES} 次被重启打断，不再续跑`)
+  if (recovered.gaveUp.length) console.log(`[agentd] ${recovered.gaveUp.length} 个任务连续 ${MAX_RESUMES} 次因 agentd 崩溃中断，不再续跑`)
   if (recovered.failed.length) console.log(`[agentd] 标记 ${recovered.failed.length} 个中断任务为失败`)
   let pushState = () => {}
   const replyLimiter = new ReplyLimiter(config.slack.maxRepliesPerHour)
   let poller: SlackPoller | null = null
+  const slackSnap = () => JSON.stringify([poller?.status(), poller?.inbox().map((i) => [i.key, i.count, i.blockedBy, i.held])])
+  // 剧本读不到时不生成任务，但状态和收件箱会变，也要推
+  const flushSlack = () => {
+    const before = slackSnap()
+    void poller?.flushDue().then((n) => (n || slackSnap() !== before) && pushState())
+  }
   const slackFor = () => {
     const c = poller?.connection()
     return c ? { poster: c.client, me: c.me } : null
@@ -248,7 +254,7 @@ async function runDaemon(): Promise<void> {
     // 会话的任务结束后，把这期间攒下的消息合成下一个任务
     onSettled: () => {
       pushState()
-      void poller?.flushDue().then((n) => n && pushState())
+      flushSlack()
       afterScheduleTasks()
     },
   })
@@ -504,10 +510,9 @@ async function runDaemon(): Promise<void> {
     if (polling) return
     polling = true
     // 新收到的消息（进了收件箱或直接生成了任务）也要推，App 才能马上显示
-    const snap = () => JSON.stringify([poller!.status(), poller!.inbox().map((i) => [i.key, i.count, i.blockedBy])])
-    const before = snap()
+    const before = slackSnap()
     await poller!.tick()
-    if (snap() !== before) pushState()
+    if (slackSnap() !== before) pushState()
     polling = false
   }
   // slackctl 时起实时监听；每分钟的搜索保留作补漏
@@ -540,7 +545,7 @@ async function runDaemon(): Promise<void> {
   }
   void pollOnce().then(ensureListener)
   const timer = setInterval(() => void pollOnce().then(ensureListener), config.slack.pollSeconds * 1000)
-  const flushTimer = setInterval(() => void poller!.flushDue().then((n) => n && pushState()), 5000)
+  const flushTimer = setInterval(flushSlack, 5000)
   // 睡眠期间实时监听收不到推送、醒来也不会补发：一醒就搜一轮；搜索索引有延迟，30 秒后再补一轮
   const stopWake = watchWake({
     onWake: (ms) => {
@@ -626,7 +631,7 @@ async function runDaemon(): Promise<void> {
   void approvals.tick()
   const approvalTimer = setInterval(() => void approvals.tick(), APPROVAL_POLL_MS)
 
-  // 因为断网失败的任务：网络恢复后自动重跑一次
+  // 因为断网、睡眠失败的任务：网络恢复后自动接着跑
   const networkRetry = new NetworkRetry({
     ledger,
     awake: systemAwake,

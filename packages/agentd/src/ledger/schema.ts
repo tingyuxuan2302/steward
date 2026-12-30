@@ -153,6 +153,7 @@ export const MIGRATIONS: [string, string, string][] = [
   ['tasks', 'live_cwd', 'TEXT'],
   ['tasks', 'pending_confirm', 'TEXT'],
   ['tasks', 'waiting_background', 'TEXT'],
+  ['tasks', 'queued_for', 'TEXT'],
   ['tasks', 'context_tokens', 'INTEGER'],
   ['tasks', 'reviewed_at', 'TEXT'],
   /** 终端画面上等你回答的框（JSON）：agentd 重启时清空 */
@@ -160,6 +161,11 @@ export const MIGRATIONS: [string, string, string][] = [
   ['todos', 'release_watch', 'TEXT'],
   ['todos', 'remind_at', 'TEXT'],
   ['todos', 'reminded_at', 'TEXT'],
+  /** 属于哪个 Meegle 需求：不能每次从说明里现认，说明会被整段改写 */
+  ['todos', 'story_id', 'TEXT'],
+  /** 最近一次是哪个任务、什么时候改写的 */
+  ['todos', 'rewritten_by', 'TEXT'],
+  ['todos', 'rewritten_at', 'TEXT'],
   /** 客户端给每份草稿起的幂等键：同一份草稿重发（上次其实建成了、只是没收到回应）不再新建一条 */
   ['tasks', 'client_id', 'TEXT'],
   /** 最近一次叫醒任务的那条消息（JSON）：重新排队时改写 */

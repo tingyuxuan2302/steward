@@ -13,7 +13,7 @@ import { supersedeOlder } from "../decisions.js";
 import type { ApprovalWait, Ledger } from "../ledger/ledger.js";
 import { FOLLOW_UP_DELAY_MS } from "../learning/learner.js";
 import { replyTargetOf } from "../slack/reply-target.js";
-import { relatedOpenTodos, supersedeOlderWaits } from "../todo-thread.js";
+import { openTodosAbout, relatedOpenTodos, supersedeOlderWaits } from "../todo-thread.js";
 import { dmWaitKeys, watchReplies } from "../slack/dm-wait.js";
 import {
   branchRule,
@@ -54,8 +54,7 @@ export interface SlackPoster {
 }
 
 /**
- * 早先代发的消息末尾带过署名（现在不带了，对方看不出是代发）；历史消息里还有，识别代发时要一并认。
- * 「Sent using <@…>」是 Slack 插件 slack_send_message 自己加的，所以发消息一律走 agentd 的用户 token。
+ * 代发消息末尾的署名，识别代发时要认：第一种是早先 agentd 自己加的（现在不加了，历史消息里还有）。
  */
 /** 第二种是 Slack 里 Claude 应用自动加的，用户 ID 每个 workspace 不一样 */
 const AI_SIGNATURE = /(?:_🤖 由 Claude 代发_|Sent using <@U[A-Z0-9]+>)/;
@@ -238,8 +237,8 @@ export async function replySlack(
 }
 
 /**
- * 以用户身份发 Slack 消息到任意会话（私信、频道、线程），替代 Slack 插件的 slack_send_message：
- * 插件发出的消息会自动带「Sent using @Claude」，这里走 agentd 的用户 token，对方看到的就是我本人发的。
+ * 以用户身份发 Slack 消息到任意会话（私信、频道、线程）。Slack 插件不可用时的备用：
+ * 「via Claude」标志由 Slack 按发送应用加，这里走 agentd 的用户 token，带不上。
  * 发私信会登记等回复，对方一回就接着这个会话。
  */
 export async function sendSlackMessage(
@@ -445,9 +444,8 @@ export async function addTodo(
       "这件事已经在待决定卡片里了，用户会在卡片上处理，不要再为它记待办",
     );
   // 同一件事（派活链 / 会话 / 同一个 Meegle 需求）已有未完成待办：只准改写，不准再堆一条
-  const open = relatedOpenTodos(ctx.ledger, ctx.task);
   if (args.replaceId) {
-    if (!open.some((x) => x.id === args.replaceId))
+    if (!conversationTodos(ctx).some((x) => x.id === args.replaceId))
       throw new Error(`${args.replaceId} 不是这件事里未完成的待办`);
     ctx.ledger.rewriteTodo(
       args.replaceId,
@@ -456,8 +454,12 @@ export async function addTodo(
     );
     return `已改写待办（${args.replaceId}）。`;
   }
-  if (open.length && !args.separate) {
-    const list = open
+  const same = openTodosAbout(ctx.ledger, ctx.task, said);
+  if (same.length && !args.separate) {
+    const shown = shownTodos.get(ctx.ledger) ?? new Set<string>();
+    shownTodos.set(ctx.ledger, shown);
+    for (const x of same) shown.add(`${ctx.task.id}:${x.id}`);
+    const list = same
       .map(
         (x) =>
           `- ${x.id}「${x.title}」${x.detail ? `\n  说明：${x.detail.replace(/\n/g, "\n  ")}` : ""}`,
@@ -482,9 +484,18 @@ export async function addTodo(
   return `已记入用户的待办（${todo.id}）。用户做完后会自己勾掉；之后如果是你替用户把这件事做完了（例如用户让你代发），调 complete_todo 勾掉它。`;
 }
 
-/** 这件事里还没勾掉的待办：同一会话、派活链或同一个 Meegle 需求下的 */
+/**
+ * add_todo 列给任务看过的待办（`任务:待办`）。靠内容里的需求链接找到的，它回头改写、勾掉时不一定再带链接，得照样认
+ */
+const shownTodos = new WeakMap<object, Set<string>>();
+
+/** 这件事里还没勾掉的待办：同一会话、派活链、同一个 Meegle 需求下的，加上列给它看过的 */
 function conversationTodos(ctx: AgentToolContext) {
-  return relatedOpenTodos(ctx.ledger, ctx.task);
+  const related = new Set(relatedOpenTodos(ctx.ledger, ctx.task).map((x) => x.id));
+  const shown = shownTodos.get(ctx.ledger);
+  return ctx.ledger
+    .listTodos({ status: "open" })
+    .filter((x) => related.has(x.id) || shown?.has(`${ctx.task.id}:${x.id}`));
 }
 
 /** 待办里的事你已经替用户做完了（例如代发了回复）：直接勾掉，不要让用户自己去勾 */

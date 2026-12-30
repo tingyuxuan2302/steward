@@ -9,16 +9,16 @@ Steward 是一个常驻在 Mac 上的私人工作助理：后台服务 `agentd` 
 ## 护栏
 
 **会被拒绝的**：推送到受保护分支（默认 `master`、`main`、`release*`、`sit*`）、force push、`--all` / `--mirror`、`--no-verify`、
-改写 `core.hooksPath` 或 `GIT_CONFIG_*`、推送目标含变量或命令替换、同一条命令里先切分支 / 换目录再裸推送、`gh pr merge` / `glab mr merge`；
+改写 `core.hooksPath` 或 `GIT_CONFIG_*`、推送目标分支看不清（同一条命令里直接赋值的变量能认）、推送来源的变量可能为空或不能确认是提交号、同一条命令里先切分支 / 换目录再裸推送、`gh pr merge` / `glab mr merge`；
 总开关关闭时，一切对外写动作。
 
 **worktree 与分支由你定**：派活时在「在哪干」里选一个 worktree（扫 `config.yaml` 的 `repos`），任务就在那个目录里跑；
 默认是「自动」：按待办/输入里的 Meegle 需求号（链接里的 `detail/<id>` 或 `m-<id>`）找分支名对得上的 worktree，认不出就不指定。同一个 worktree 可以同时跑多个任务，各开各的终端。
-**重启不丢任务**：agentd 重启（改了代码、崩了）后，上次在跑和排队的任务重新入队，跑到一半的用 `claude --resume` 续同一个会话并提示它先核对现状（一轮说完、在等后台命令或子任务回来的也续，后台活要它重新起）；同一个任务连续被打断 5 次就不再续跑。重启前开着、做完一轮在等你接着说话的终端，重启后也会 `--resume` 重新打开（输入框里没提交的字会丢）。
+**重启不丢任务**：agentd 重启（改了代码、崩了）后，上次在跑和排队的任务重新入队，跑到一半的用 `claude --resume` 续同一个会话并提示它先核对现状（一轮说完、在等后台命令或子任务回来的也续，后台活要它重新起）；正常重启、关机不限次数，agentd 连续崩溃 5 次打断同一个任务才不再续跑。重启前开着、做完一轮在等你接着说话的终端，重启后也会 `--resume` 重新打开（输入框里没提交的字会丢）。
 
-**合盖和断网**：电脑合盖睡眠时会短暂自动唤醒，这期间只收消息、任务先排队，等真正醒来再跑。因为断网失败的任务（3 天内），网络恢复后自动重跑一次；还是断网失败就等你点「重新运行」。
+**合盖和断网**：电脑合盖睡眠时会短暂自动唤醒，这期间只收消息、任务先排队，等真正醒来再跑。因为断网、睡眠中断的任务（3 天内），网络恢复后自动接着原会话跑；接上又断的隔一阵再试（1、5、15、30 分钟…），连着 8 次都断才等你点「重新运行」。
 选「新开分支」由 agentd 自己 fetch 后基于 origin 默认分支建 worktree（目录沿用该仓库已有 worktree 的上级目录，没有就用 `<仓库名>-wt`；目录名也照该仓库的习惯：`feat/m-1-x` 建成 `m-1-x` 还是 `feat-m-1-x`）。
-agent 的 `git worktree add/remove/move`、`git switch`、`git checkout <分支>` / `-b`、Claude Code 的 `EnterWorktree` / `ExitWorktree` 一律拒绝；
+agent 可以自己 `git worktree add`；`git worktree remove/move`、`git switch`、`git checkout <分支>` / `-b`、Claude Code 的 `EnterWorktree` / `ExitWorktree` 一律拒绝；
 `git checkout -- <文件>` 这类恢复文件的用法放行。同一个 worktree 同时只跑一个任务。
 
 **怎么判定「对外写动作」**：Bash 里的 git push、gh / glab 写命令、curl / wget 的写请求、npm publish、scp / ssh / rsync 远端；
@@ -53,7 +53,7 @@ npm test                                      # 单元测试
 PreToolUse 钩子出任何错都按拒绝处理（agentd 不在时 claude 会放行工具，所以 agentd 退出时会先杀掉所有终端）；
 agent 工具（回 Slack、请你决定等）走 agentd 的 HTTP MCP；结构化日志读 claude 自己的会话 jsonl。
 MCP 工具要你填的确认表单（例如改线上配置前的确认）经 `Elicitation` 钩子搬到对话里，直接在那里填、点同意或拒绝，今日页也会列出来；
-要开网页的、字段类型画不了的才留在终端里弹。
+要开网页的、字段类型画不了的，在对话里就地展开它的画面来答。
 表单没答时 agentd 重启，卡片留着：续跑时让 claude 用同样的参数重新提交，接到原来那张卡上；它连上之前点了会提示稍等。
 一轮结束后终端留着，空闲 `terminalIdleMinutes`（默认 30）分钟后关掉，下次接着聊会 `--resume` 同一个会话。
 上下文用到一半以上时，续跑前先压缩（几十秒）：你发的话先记在任务上、马上返回，压缩期间再说的并进同一轮，压完一起送到。
@@ -82,9 +82,11 @@ agentd 处理「别人发给你的私信」和「@你」的新消息（只处理
 
 把剧本放进 `~/.personal-agent/playbooks/`，示例见 `examples/playbooks/slack-code-qa.yaml`。agent 在 Slack 任务里有两个专用工具：
 - 同一会话连发的消息会合并处理：最后一条之后静默 `slack.debounceSeconds`（默认 45）秒才生成任务；这个会话已有任务在排队或在跑时，新消息先攒着，等它结束后合成一个任务。
+- 剧本读不到（文件没了、软链断了、写错了）时，消息留在收件箱里不丢（重启也在），客户端侧栏会提示；剧本恢复后自动补处理，期间你自己回过的跳过。
 - `reply_slack`：只能回到触发任务的那个会话（私信直接回，频道里回在线程中），每小时有上限（`slack.maxRepliesPerHour`，默认 20）。
   用它或决定卡片的「发送」在频道线程里发过话后，agentd 会盯这个线程 7 天，对方不 @ 你直接回也会续同一个任务。
-  其他 Slack 发送途径（Slack MCP、`slack.com/api`、`slackctl message send` 等）都会被护栏拦下。
+  其他 Slack 发送途径（Slack MCP、`slack.com/api`、`slackctl message send` 等）在终端会话里要你确认才发，无人值守时会被护栏拦下。
+  私信别人、发别的频道默认走 Slack 插件，消息会带「via Claude」标志；`reply_slack` 和决定卡片的「发送」走 agentd 自己的 token，不带。
 - `request_decision`：定不了的事交给你，并给你自己发一条 Slack 提醒。客户端「待你决定」里可以一键发送它拟的回复、
   给一句指示让它接着干（续同一个会话），或忽略。
 - `wait_for_reply`：向别人要了东西、问了问题，要等对方回话才能接着做时调用。这一轮结束后任务记为「等待回复」，
@@ -113,7 +115,7 @@ cd packages/app
 nsh run .
 ```
 
-**待你处理**：没有你点「确认完成」，任务就一直留在今日页的「待你处理」里：要你回话、确认、动手的，出错或中断的（失败的任务隔天也不消失，重新运行或删除才走），以及它做完了等你确认的。Slack 消息自动处理完的不用确认，直接算完成。单纯去开会的待办不进这里：日历里有的只在「今天的会议」列一次，日历里没有的（临时拉的 Meet）也列在「今天的会议」，过了当天不再展示。
+**待你处理**：对话跑完就算完成，不用你点；要你确认的是整件事（一个需求、一个 worktree 或单独派的一个任务）。没有你点「确认完成」，这件事就一直留在今日页的「待你处理」里：要你回话、确认、动手的，出错或中断的（失败的任务隔天也不消失，重新运行或删除才走），以及它做完了等你确认的。从页签栏移除了的对话，它的卡片、待办和结果不再列在这里（同一件事还有别的对话就只列那些；你手动加的待办、到点提醒不受影响；对话又跑起来会自动回来）。Slack 消息自动处理完的不用确认，直接算完成。单纯去开会的待办不进这里：日历里有的只在「今天的会议」列一次，日历里没有的（临时拉的 Meet）也列在「今天的会议」，过了当天不再展示。
 
 **提醒**：等你处理的事都在侧边栏顶上的铃铛里，点一条直接进它的任务对话（手动加的待办没有对话，回今日页）。新来的会主动叫你：
 - 右上角弹一张卡片，不自动消失，点「去处理」进对话，处理掉了自己收走；正看着那条对话、或就在今日页时不弹；
@@ -144,12 +146,12 @@ NSH 在 macOS 上只有签名的 app bundle 能弹系统通知；不满足时（
 - **一条主对话**：挂在 `meegle:{需求号}` 上最新的那条会话，出计划、开发、等回复、提测都在里面。做过的需求再点就是「继续」；派活框里贴了这个需求的链接也送进它；它在跑就把话打进终端。
 - **一页**：左侧树按需求列（需求名在上、分支名在下；没有需求号的 worktree 仍写分支名），今日页、Meegle 列表、搜索点进来都是主对话。旧会话收在页签栏的「历史对话」里，不删。
 - **右侧单独一栏 Git**：当前分支和改动文件树（没提交的、已提交还没进基准分支的），可以收起、拖左边框调宽，状态下次启动沿用；点文件在主区域开一个 diff 页签，和对话、终端平级。
-- **页签栏里对话是对话、终端是终端**：「＋」弹菜单选「新对话」或「新终端」（⌘T 直接开新对话）；终端在这个 worktree 里开，和对话平级，切对话时都在。claude 自己的终端画面只在它弹了框等你时，从对话里的提示卡片拉出来。按 Esc 打断它（先弹窗确认）；附件拖进对话或在输入框里粘贴。终端里的网址点一下就用浏览器打开（用触控板往回翻历史时暂不认，滚回底部恢复）。
+- **页签栏里对话是对话、终端是终端**：「＋」弹菜单选「新对话」或「新终端」（⌘T 直接开新对话）；终端在这个 worktree 里开，和对话平级，切对话时都在。不用去看 claude 的终端：每一步的命令输出、报错和改动 diff 在对话里点开就有，正在跑哪条命令也写着；它弹的框有编号选项的直接点按钮，其余的把它的画面就地展开；没跑起来时原因、没送到的话和「重新运行」都在对话里。按 Esc 打断它（先弹窗确认）；附件拖进对话或在输入框里粘贴。终端里的网址点一下就用浏览器打开（用触控板往回翻历史时暂不认，滚回底部恢复）。
 - **哪个页面都能派活**：侧边栏「新任务」或 ⌘N 弹出派活框，和今日页顶上的是同一份草稿，关掉不丢。
 - **「＋」开的新对话是附属对话**：做完不单独等你确认，也不影响需求状态。
 - **今日 TODO 待办按需求收成一行**：只写眼下最急的一步，点开逐项处理（到点提醒、出错或中断单独列）。
 - **今日页的 Meegle 区只列还没提测的**：前端排期覆盖今天的一律列出，在「待你处理」里已有一行的也列；已逾期、漏排期的别处有了就不重复。已提测、排期还没过的只在「Meegle 需求」页里看。
-- **需求完成由你点**：一轮跑完只是等你看结果。点「需求完成」会作废卡片、勾掉待办、不再等回复，没到点的提醒留着；可以撤回（作废的卡片恢复不了，那条回到「待你处理」）。之后又派活会自动变回未完成。
+- **确认的是需求，不是对话**：点「确认完成」会先弹窗问一句（还有没做的待办会列出来），确认后这个需求名下的对话、待办、在等的一起收掉，没到点的提醒留着。任务页能撤回，之后又有新活会自动恢复成没完成。
 - 没有需求号的 Slack 线程仍按线程一件事；Slack 里派生的开发会话在需求页里是附属页签，不并进主对话。
 
 ## 周报
@@ -176,7 +178,7 @@ agentd 在后台记住两种东西，不用你管：
 
 | 路径 | 内容 |
 |---|---|
-| `config.yaml` | 可选配置：`port`、`model`、`maxConcurrency`、`defaultCwd`、`runner`、`claudePath`、`terminalIdleMinutes`、`protectedBranches`、`repos`、`writeCommandPatterns`、`slack.pollSeconds`、`slack.maxRepliesPerHour`、`slack.backend`、`slack.debounceSeconds`、`calendar.enabled`、`calendar.pollSeconds`、`calendar.calendarIds`、`meegle.*`、`approval.*`、`release.*`、`learning.*`（见下）。改了自动生效（2 秒内）：`maxConcurrency`、`model`、`repos`、`protectedBranches`、`writeCommandPatterns`、`claudePath`、`terminalIdleMinutes`；其余要重启，日志会提示 |
+| `config.yaml` | 可选配置：`port`、`model`、`maxConcurrency`（同时跑几个任务，默认 2，最大 16，`0` 为不限）、`defaultCwd`、`runner`、`claudePath`、`terminalIdleMinutes`、`protectedBranches`、`repos`、`writeCommandPatterns`、`slack.pollSeconds`、`slack.maxRepliesPerHour`、`slack.backend`、`slack.debounceSeconds`、`calendar.enabled`、`calendar.pollSeconds`、`calendar.calendarIds`、`meegle.*`、`approval.*`、`release.*`、`learning.*`（见下）。改了自动生效（2 秒内）：`maxConcurrency`、`model`、`repos`、`protectedBranches`、`writeCommandPatterns`、`claudePath`、`terminalIdleMinutes`；其余要重启，日志会提示 |
 | `recovery.json` | 重启续跑记录：退出时被打断的任务、每个任务连续续跑了几次、开着的空闲终端 |
 | `playbooks/` | 剧本（`*.yaml`），按文件名顺序第一个匹配的生效 |
 | `git-hooks/` | agentd 启动时生成的 git 钩子（pre-push 拦受保护分支，其余转交仓库原有钩子） |
@@ -195,6 +197,7 @@ agentd 在后台记住两种东西，不用你管：
 meegle:
   projectKey: acme
   storyField: field_abc123          # 缺陷「关联需求」的自定义字段，可选
+  techDocField: field_def456        # 需求「技术文档链接」的自定义字段，可选；配了，还没开始的需求会标出服务端已贴的技术文档
   systemRepos: { new: shop-console, old: shop-admin }
   systemPatterns: { new: 新后台, old: 老后台 }   # 按标题猜缺陷属于哪个系统
 approval:

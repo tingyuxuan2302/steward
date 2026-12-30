@@ -1,11 +1,16 @@
-import { Text, View, openUrl, signal } from 'nsh'
+import { Text, View, effect, openUrl, signal } from 'nsh'
 import { Button, Input } from 'nsh/base'
 import { ASK_OPTION, HOLD_OPTION, type Decision, type OpenQuestion } from '../../../protocol/src/index'
+import { createAttachments, withAttachments } from '../attachments'
 import { getApi } from '../boot'
+import { ActionButton } from './ActionButton'
 import { formatRemind, guessRemindAt } from '../format'
 import { go } from '../nav'
+import { AttachmentList, DropZone } from './AttachmentBar'
 import { MarkdownBlock } from './MarkdownBlock'
-import { dropDecision, upsertTodo } from '../store'
+import { LinkText } from './LinkText'
+import type { MrUrl } from '../links'
+import { decisionDrafts, decisionSubmits, dropDecision, setDecisionSubmit, taskMrUrl, upsertTodo } from '../store'
 import { RemindPicker } from './RemindPicker'
 import { WorktreePicker, createWorktreeChoice, newChoice, refreshWorktrees } from './WorktreePicker'
 
@@ -59,9 +64,13 @@ function isLongContext(c: string): boolean {
 
 /** 一条待你决定：背景、原消息、它的建议，三种答法。今日页里点开就地作答。 */
 /** embedded：嵌在任务对话里，不再给「任务详情」跳转，左边不留展开箭头的缩进 */
-export function DecisionCard(props: { d: () => Decision; embedded?: boolean }) {
+export function DecisionCard(props: { d: () => Decision; embedded?: boolean; mrUrl?: MrUrl }) {
   const id = props.d().id
-  const draft = signal(props.d().suggestion ?? '')
+  const saved = decisionDrafts.get(id)
+  const draft = signal(saved?.text ?? props.d().suggestion ?? '')
+  // 附件：拖到卡片上或在输入框里粘贴，路径跟着指示 / 方案一起交给它
+  const files = createAttachments()
+  const hasFiles = () => files.items().length > 0
   // 背景默认收到 6 行，长了给「展开全文」
   const ctxOpen = signal(false)
   // 开发提案：默认是 agent 提议的 worktree（已有的，或要新开的分支），可以换
@@ -78,7 +87,7 @@ export function DecisionCard(props: { d: () => Decision; embedded?: boolean }) {
   }
   // 开发提案附带的问题：确认开发前逐条回答（老版本 agentd 没有这个字段）
   const questions = () => props.d().openQuestions ?? []
-  const openAnswers = signal<string[]>(questions().map(() => ''))
+  const openAnswers = signal<string[]>(saved?.answers ?? questions().map(() => ''))
   const setOpenAnswer = (i: number, v: string) => openAnswers.set(openAnswers().map((a, j) => (j === i ? v : a)))
   const unanswered = () => questions().filter((_, i) => !openAnswers()[i]?.trim()).length
   // 「先问 XX」：只有来源是 Slack 会话才能让它去问（reply_slack 只能回来源会话）
@@ -88,29 +97,37 @@ export function DecisionCard(props: { d: () => Decision; embedded?: boolean }) {
   // 开发被卡住（没接口文档、文档打不开等）：只答阻塞项，答完让它去解决；要你拍板的问题等它拿到接口再列
   const blocked = () => questions().some((q) => q.blocking)
   const holding = () => questions().some((q, i) => q.blocking && openAnswers()[i] === HOLD_OPTION)
-  const holdText = signal('')
+  const holdText = signal(saved?.hold ?? '')
+  effect(() => void decisionDrafts.set(id, { text: draft(), answers: openAnswers(), hold: holdText() }))
   const blockersReady = () =>
     questions().every((q, i) => !q.blocking || !!openAnswers()[i]?.trim()) && (!holding() || !!holdText().trim())
-  const busy = signal(false)
-  const error = signal<string | null>(null)
+  const submit = () => decisionSubmits().get(id)
+  const submitting = () => submit()?.action ?? null
+  // 加定时待办只跟这张卡片自己有关，留在本地
+  const reminding = signal(false)
+  const remindError = signal<string | null>(null)
+  const busy = () => reminding() || submitting() !== null
+  const error = () => remindError() ?? submit()?.error ?? null
   const answer = async (action: 'send' | 'instruct' | 'dismiss' | 'develop', text = draft().trim()) => {
     if (busy()) return
-    busy.set(true)
-    error.set(null)
+    // 忽略不带内容；发到 Slack 的回复不能带本机路径（有附件时按钮已禁用）
+    if (action === 'instruct' || action === 'develop') text = withAttachments(text, files.items())
+    const moved = action === 'develop' ? override() : null
+    remindError.set(null)
+    setDecisionSubmit(id, { action, creating: action === 'develop' && (moved ? !('path' in moved) : !proposed?.exists) })
     try {
       await getApi().answerDecision(
         id,
         action,
         action === 'dismiss' ? null : text,
-        action === 'develop' ? override() : null,
+        moved,
         action === 'develop' && questions().length ? openAnswers().map((a) => a.trim()) : undefined,
       )
       dropDecision(id, action === 'instruct' || action === 'develop' ? { action, text } : undefined)
+      setDecisionSubmit(id, null)
       if (action === 'develop') void refreshWorktrees()
     } catch (e) {
-      error.set(e instanceof Error ? e.message : String(e))
-    } finally {
-      busy.set(false)
+      setDecisionSubmit(id, { action: null, error: e instanceof Error ? e.message : String(e) })
     }
   }
   // 定时待办：这件事要到某个时间再办（比如约好下周一发布），记成待办、到点提醒；上下文里写了时间就先填上
@@ -123,8 +140,8 @@ export function DecisionCard(props: { d: () => Decision; embedded?: boolean }) {
   const addRemind = async () => {
     const at = remindAt()
     if (busy() || !at || !remindTitle().trim()) return
-    busy.set(true)
-    error.set(null)
+    reminding.set(true)
+    remindError.set(null)
     try {
       const t = await getApi().createTodo({
         title: remindTitle().trim(),
@@ -136,15 +153,15 @@ export function DecisionCard(props: { d: () => Decision; embedded?: boolean }) {
       remindDone.set(t.remindAt ?? null)
       remindOpen.set(false)
     } catch (e) {
-      error.set(e instanceof Error ? e.message : String(e))
+      remindError.set(e instanceof Error ? e.message : String(e))
     } finally {
-      busy.set(false)
+      reminding.set(false)
     }
   }
   const ws = () => props.d().workspace
   const canSend = () => props.d().replyTarget !== null && !ws()
   return (
-    <View class={`gap-3 px-4 pb-4 ${props.embedded ? '' : 'pl-10'}`}>
+    <DropZone a={files} class={`gap-3 rounded-md px-4 pb-4 ${props.embedded ? '' : 'pl-10'}`}>
       <If when={ws()}>
         {(w) => (
           <View testID={`decision-workspace-${id}`} class="gap-1.5 rounded-md bg-muted px-3 py-2">
@@ -158,7 +175,7 @@ export function DecisionCard(props: { d: () => Decision; embedded?: boolean }) {
       <If when={props.d().context}>
         {(c) => (
           <View class="gap-1">
-            <Text class={`text-sm text-muted-foreground ${ctxOpen() ? '' : 'line-clamp-6'}`}>{c()}</Text>
+            <LinkText testID={`decision-context-${id}`} class={`text-sm text-muted-foreground ${ctxOpen() ? '' : 'line-clamp-6'}`} text={c} mrUrl={props.mrUrl ?? taskMrUrl(props.d().taskId)} />
             <If when={isLongContext(c())}>
               <Button onPress={() => ctxOpen.set(!ctxOpen())} class="self-start active:opacity-60" testID={`decision-context-toggle-${id}`}>
                 <Text class="text-xs text-primary">{ctxOpen() ? '收起' : '展开全文'}</Text>
@@ -187,10 +204,17 @@ export function DecisionCard(props: { d: () => Decision; embedded?: boolean }) {
         class="rounded-md border border-border px-3 py-2"
         edit={{
           onChange: (v) => draft.set(v),
+          onPaste: (e) => void files.paste(e),
           inputTestID: `decision-text-${id}`,
           placeholder: ws() ? '开发方案，可以改过再确认' : canSend() ? '要发出的回复，或给它的指示' : '给它的指示',
         }}
       />
+      <AttachmentList a={files} testID={`decision-files-${id}`} />
+      <If when={canSend() && hasFiles()}>
+        <Text testID={`decision-files-hint-${id}`} class="text-xs text-muted-foreground">
+          附件只能交给它看，不能随「发送这段回复」发到 Slack；要直接发回复，先移除附件
+        </Text>
+      </If>
       <If when={ws() && questions().length > 0}>
         <View testID={`decision-open-${id}`} class="gap-2 rounded-md border border-border px-3 py-2">
           <Text class={`text-xs ${blocked() ? 'text-destructive' : 'text-muted-foreground'}`}>
@@ -230,9 +254,9 @@ export function DecisionCard(props: { d: () => Decision; embedded?: boolean }) {
                 <If when={!(q().blocking && openAnswers()[idx()] === HOLD_OPTION) && openAnswers()[idx()] !== ASK_OPTION}>
                 <Input
                   testID={`decision-open-${id}-${idx()}`}
-                  value={q().options.includes(openAnswers()[idx()] ?? '') || openAnswers()[idx()] === ASK_OPTION ? '' : (openAnswers()[idx()] ?? '')}
+                  value={openAnswers()[idx()] ?? ''}
                   onChange={({ value }) => setOpenAnswer(idx(), value)}
-                  placeholder={q().options.length ? '都不合适就自己写' : '写一句你的决定'}
+                  placeholder={q().options.length ? '选一个再改，或直接自己写' : '写一句你的决定'}
                   class="rounded-md border border-input bg-background px-2 py-1 text-sm text-foreground"
                 />
                 </If>
@@ -265,14 +289,14 @@ export function DecisionCard(props: { d: () => Decision; embedded?: boolean }) {
               class="flex-1 rounded-md border border-input bg-background px-3 py-1.5 text-sm text-foreground"
             />
             <RemindPicker value={remindAt()} onChange={(v) => remindAt.set(v)} testID={`decision-remind-at-${id}`} disabled={busy()} />
-            <Button
+            <ActionButton
               testID={`decision-remind-add-${id}`}
               disabled={busy() || !remindAt() || !remindTitle().trim()}
-              onPress={() => void addRemind()}
+              onPress={() => addRemind()}
               class="rounded-md bg-primary px-3 py-1.5 active:opacity-70 disabled:opacity-40"
             >
               <Text class="text-sm text-primary-foreground">加入待办</Text>
-            </Button>
+            </ActionButton>
           </View>
         </View>
       </If>
@@ -294,56 +318,61 @@ export function DecisionCard(props: { d: () => Decision; embedded?: boolean }) {
       </If>
       <View class="flex-row gap-2">
         <If when={ws() && blocked()}>
-          <Button
+          <ActionButton
             testID={`decision-unblock-${id}`}
-            disabled={busy() || !blockersReady()}
-            onPress={() => void answer('instruct', blockerInstruction(questions(), openAnswers(), holdText()))}
+            loading={submitting() === 'instruct'}
+            disabled={busy() || files.busy() || !blockersReady()}
+            onPress={() => answer('instruct', blockerInstruction(questions(), openAnswers(), holdText()))}
             class="rounded-md bg-primary px-3 py-1.5 active:opacity-70 disabled:opacity-40"
           >
             <Text class="text-sm text-primary-foreground">{holding() ? '先不动，按我的指示来' : '按这个去解决阻塞'}</Text>
-          </Button>
+          </ActionButton>
         </If>
         <If when={ws() && !blocked() && asking()}>
-          <Button
+          <ActionButton
             testID={`decision-ask-${id}`}
-            disabled={busy()}
-            onPress={() => void answer('instruct', askInstruction(draft(), questions(), openAnswers(), who()))}
+            loading={submitting() === 'instruct'}
+            disabled={busy() || files.busy()}
+            onPress={() => answer('instruct', askInstruction(draft(), questions(), openAnswers(), who()))}
             class="rounded-md bg-primary px-3 py-1.5 active:opacity-70 disabled:opacity-40"
           >
             <Text class="text-sm text-primary-foreground">{`去问${who()}，回了再提方案`}</Text>
-          </Button>
+          </ActionButton>
         </If>
         <If when={ws() && !blocked() && !asking()}>
-          <Button
+          <ActionButton
             testID={`decision-develop-${id}`}
-            disabled={busy() || !draft().trim() || !where.ready() || unanswered() > 0}
-            onPress={() => void answer('develop')}
+            loading={submitting() === 'develop'}
+            disabled={busy() || files.busy() || !draft().trim() || !where.ready() || unanswered() > 0}
+            onPress={() => answer('develop')}
             class="rounded-md bg-primary px-3 py-1.5 active:opacity-70 disabled:opacity-40"
           >
-            <Text class="text-sm text-primary-foreground">{unanswered() > 0 ? `还有 ${unanswered()} 个问题没回答` : '确认在这里开发'}</Text>
-          </Button>
+            <Text class="text-sm text-primary-foreground">{unanswered() > 0 ? `还有 ${unanswered()} 个问题没回答` : submitting() !== 'develop' ? '确认在这里开发' : submit()?.creating ? '正在新开 worktree…' : '正在开工…'}</Text>
+          </ActionButton>
         </If>
         <If when={!(ws() && (blocked() || asking()))}>
-          <Button
+          <ActionButton
             testID={`decision-instruct-${id}`}
-            disabled={busy() || !draft().trim()}
-            onPress={() => void answer('instruct', ws() ? instructWithAnswers(draft(), questions(), openAnswers()) : draft().trim())}
+            loading={submitting() === 'instruct'}
+            disabled={busy() || files.busy() || (!draft().trim() && !hasFiles())}
+            onPress={() => answer('instruct', ws() ? instructWithAnswers(draft(), questions(), openAnswers()) : draft().trim())}
             class={ws()
               ? 'rounded-md bg-control px-3 py-1.5 active:opacity-70 disabled:opacity-40'
               : 'rounded-md bg-primary px-3 py-1.5 active:opacity-70 disabled:opacity-40'}
           >
             <Text class={`text-sm ${ws() ? 'text-foreground' : 'text-primary-foreground'}`}>作为指示让它继续</Text>
-          </Button>
+          </ActionButton>
         </If>
         <If when={canSend()}>
-          <Button
+          <ActionButton
             testID={`decision-send-${id}`}
-            disabled={busy() || !draft().trim()}
-            onPress={() => void answer('send')}
+            loading={submitting() === 'send'}
+            disabled={busy() || files.busy() || hasFiles() || !draft().trim()}
+            onPress={() => answer('send')}
             class="rounded-md bg-control px-3 py-1.5 active:opacity-70 disabled:opacity-40"
           >
             <Text class="text-sm text-foreground">发送这段回复</Text>
-          </Button>
+          </ActionButton>
         </If>
         <If when={!ws()}>
           <Button
@@ -355,15 +384,16 @@ export function DecisionCard(props: { d: () => Decision; embedded?: boolean }) {
             <Text class="text-sm text-foreground">{remindDone() ? '再加一条定时待办' : '定时待办'}</Text>
           </Button>
         </If>
-        <Button
+        <ActionButton
           testID={`decision-dismiss-${id}`}
+          loading={submitting() === 'dismiss'}
           disabled={busy()}
-          onPress={() => void answer('dismiss')}
+          onPress={() => answer('dismiss')}
           class="rounded-md px-3 py-1.5 active:bg-muted disabled:opacity-40"
         >
           <Text class="text-sm text-muted-foreground">忽略</Text>
-        </Button>
+        </ActionButton>
       </View>
-    </View>
+    </DropZone>
   )
 }

@@ -30,10 +30,12 @@ import type {
   WorkspaceRequest,
   Worktree,
   WeeklyReportState,
+  SkillEntry,
 } from "@personal-agent/protocol";
 import { handleMcp } from "../agent/http.js";
 import type { AgentToolContext } from "../agent/tools.js";
 import { denyOutput } from "../pty/hooks.js";
+import { slimEntry } from "./slim-transcript.js";
 import type { Config } from "../config.js";
 import type { Ledger } from "../ledger/ledger.js";
 import type { TaskQueue } from "../queue.js";
@@ -47,9 +49,9 @@ import {
 } from "../changes.js";
 import { parseSlackPermalink } from "../slack/reply-target.js";
 import { objectKeyFor, takeOver } from "../handover.js";
-import { continueMain, finishStory, reopenStory } from "../stories.js";
+import { continueMain, finishStory, finishThing, reopenStory } from "../stories.js";
 import { retryTask } from "../retry.js";
-import { listSkills } from "../skills.js";
+import { claudeCommands, listSkills } from "../skills.js";
 import {
   findClaudeSession,
   listClaudeSessions,
@@ -57,6 +59,8 @@ import {
 } from "../claude-sessions.js";
 
 export interface ServerDeps {
+  /** claude 自带的命令（测试里换掉） */
+  claudeCommands?: () => Promise<SkillEntry[]>;
   ledger: Ledger;
   queue: TaskQueue;
   config: Config;
@@ -185,7 +189,13 @@ const confirmBody = z
 /** 对话模式：text 是一句话（打进去再回车），keys 是原样按键（Esc、数字选项、方向键） */
 const messageBody = z.union([
   z.object({ text: z.string().trim().min(1).max(100_000) }).strict(),
-  z.object({ keys: z.string().min(1).max(64) }).strict(),
+  // dialog：这几个键是答哪个框的（Task.terminalDialog.at）；框已经换了或关了就不按
+  z
+    .object({
+      keys: z.string().min(1).max(64),
+      dialog: z.string().max(64).optional(),
+    })
+    .strict(),
 ]);
 
 const meegleDevBody = z
@@ -195,6 +205,14 @@ const meegleSystemBody = z
   .object({
     ids: z.array(z.string().regex(/^\d+$/)).min(1).max(500),
     system: z.enum(["new", "old"]).nullable(),
+  })
+  .strict();
+
+const finishThingBody = z
+  .object({
+    storyId: z.string().regex(/^\d+$/).nullable(),
+    taskIds: z.array(z.string().min(1)).max(500),
+    todoIds: z.array(z.string().min(1)).max(500),
   })
   .strict();
 
@@ -232,6 +250,13 @@ const importSessionBody = z
       .string()
       .regex(/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/, "会话 id 不对") })
   .strict();
+/** 模型 id 或别名（opus、sonnet[1m] 之类），原样交给 claude --model */
+const modelName = z
+  .string()
+  .trim()
+  .min(1, "模型不能为空")
+  .max(100)
+  .regex(/^[A-Za-z0-9._:\[\]-]+$/, "模型名不合法");
 const createTaskBody = z.object({
   prompt: z
     .string()
@@ -246,6 +271,8 @@ const createTaskBody = z.object({
   clientId: z.string().trim().min(1).max(100).nullish(),
   /** 需求页里「＋ 新对话」开的附属对话 */
   side: z.boolean().optional(),
+  /** 用哪个模型跑；不给就用 config.model */
+  model: modelName.nullish(),
 });
 const openBody = z.object({
   path: z.string().trim().min(1),
@@ -259,15 +286,7 @@ const removeWorktreeBody = z.object({
 const dismissBody = z.object({
   ids: z.array(z.number().int()).min(1).max(500),
 });
-/** 模型 id 或别名（opus、sonnet[1m] 之类），原样交给 claude --model */
-const modelBody = z.object({
-  model: z
-    .string()
-    .trim()
-    .min(1, "模型不能为空")
-    .max(100)
-    .regex(/^[A-Za-z0-9._:\[\]-]+$/, "模型名不合法"),
-});
+const modelBody = z.object({ model: modelName });
 const answerBody = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("send"),
@@ -458,6 +477,17 @@ export function startServer(
     res.end(JSON.stringify(body));
   };
 
+  /** 只认侧边栏里的和 config.yaml 仓库下的 worktree，不让客户端拿路径读任意目录 */
+  const knownWorktree = async (raw: string): Promise<string> => {
+    const root = raw.replace(/\/+$/, "");
+    const known = new Set((deps.branches?.() ?? []).map((b) => b.path));
+    if (!known.has(root) && deps.worktrees)
+      for (const w of await deps.worktrees.list()) known.add(w.path);
+    if (!root || !known.has(root))
+      throw new HttpError(404, "不认识这个 worktree");
+    return root;
+  };
+
   const handle = async (req: IncomingMessage, res: ServerResponse) => {
     const header = req.headers.authorization ?? "";
     const bearer = header.startsWith("Bearer ") ? header.slice(7) : "";
@@ -517,7 +547,8 @@ export function startServer(
       const { paused } = parse(stateBody, await readJson(req));
       const was = ledger.getPaused();
       ledger.setPaused(paused);
-      if (was && !paused) queue.kick();
+      // 暂停时也要走一遍：把还在排的标成「已暂停」
+      if (was !== paused) queue.kick();
       const s = state();
       broadcast({ type: "state", state: s });
       return send(res, 200, s);
@@ -569,6 +600,7 @@ export function startServer(
         slack,
         clientId,
         side,
+        model,
       } = parse(createTaskBody, await readJson(req));
       // 同一份草稿发过了（卡顿时上次其实建成了，客户端没收到回应又点了一次）：还原来那条
       const sent = clientId
@@ -637,6 +669,7 @@ export function startServer(
         objectKey,
         clientId,
         side,
+        model,
       });
       if (objectKey)
         takeOver(ledger, objectKey, task.id, `你另派了任务 ${task.id} 接着做`);
@@ -644,10 +677,15 @@ export function startServer(
       return send(res, 201, task);
     }
     if (path === "/api/skills" && method === "GET") {
-      // 给了任务就连它所在目录（worktree）的项目级 skill 一起列
+      // 给了任务就连它所在目录（worktree）的项目级 skill 一起列；新对话页还没有任务，直接给 worktree 路径
       const taskId = url.searchParams.get("task");
-      const cwd = taskId ? (ledger.getTask(taskId)?.cwd ?? null) : null;
-      return send(res, 200, await listSkills(cwd));
+      const root = url.searchParams.get("path");
+      const cwd = taskId
+        ? (ledger.getTask(taskId)?.cwd ?? null)
+        : root
+          ? await knownWorktree(root)
+          : null;
+      return send(res, 200, await listSkills(cwd, undefined, deps.claudeCommands ?? (() => claudeCommands(config.claudePath))));
     }
     if (path === "/api/claude-sessions" && method === "GET") {
       return send(
@@ -819,6 +857,17 @@ export function startServer(
       broadcast({ type: "state", state: state() });
       return send(res, 201, t);
     }
+    if (path === "/api/things/finish" && method === "POST") {
+      const b = parse(finishThingBody, await readJson(req));
+      if (!b.storyId && !b.taskIds.length && !b.todoIds.length)
+        throw new HttpError(400, "没有要完成的事");
+      try {
+        const r = finishThing(ledger, b);
+        return send(res, 200, { ...r, stories: ledger.stories() });
+      } catch (e) {
+        throw new HttpError(409, e instanceof Error ? e.message : String(e));
+      }
+    }
     const storyAct = path.match(/^\/api\/stories\/(\d+)\/(finish|reopen)$/);
     if (storyAct && method === "POST") {
       try {
@@ -860,19 +909,14 @@ export function startServer(
     }
     if (path === "/api/branches" && method === "GET")
       return send(res, 200, deps.branches?.() ?? []);
-    // worktree 里未提交的改动：只认侧边栏里的和 config.yaml 仓库下的 worktree，不让客户端拿它读任意目录
+    // worktree 里未提交的改动
     if (
       (path === "/api/changes" ||
         path === "/api/changes/committed" ||
         path === "/api/changes/diff") &&
       method === "GET"
     ) {
-      const root = (url.searchParams.get("path") ?? "").replace(/\/+$/, "");
-      const known = new Set((deps.branches?.() ?? []).map((b) => b.path));
-      if (!known.has(root) && deps.worktrees)
-        for (const w of await deps.worktrees.list()) known.add(w.path);
-      if (!root || !known.has(root))
-        throw new HttpError(404, "不认识这个 worktree");
+      const root = await knownWorktree(url.searchParams.get("path") ?? "");
       try {
         if (path === "/api/changes")
           return send(res, 200, await listChanges(root));
@@ -1057,7 +1101,12 @@ export function startServer(
       if (!ledger.getTask(id)) throw new HttpError(404, "任务不存在");
       if ("keys" in body) {
         if (!deps.terminal.info(id)?.alive)
-          throw new HttpError(409, "终端没开着");
+          throw new HttpError(409, "claude 没在运行");
+        if (
+          body.dialog !== undefined &&
+          ledger.getTask(id)?.terminalDialog?.at !== body.dialog
+        )
+          throw new HttpError(409, "这个框已经变了，看一眼现在问的是什么");
         deps.terminal.input(id, body.keys);
         return send(res, 200, { ok: true, result: "sent" });
       }
@@ -1175,18 +1224,15 @@ export function startServer(
     if (transcript && method === "GET") {
       const id = decodeURIComponent(transcript[1]);
       if (!ledger.getTask(id)) throw new HttpError(404, "任务不存在");
-      return send(
-        res,
-        200,
-        await ledger.readTranscript(id, {
-          offset: intParam(
-            url.searchParams.get("offset"),
-            0,
-            Number.MAX_SAFE_INTEGER,
-          ),
-          limit: intParam(url.searchParams.get("limit"), 100, 500),
-        }),
-      );
+      const page = await ledger.readTranscript(id, {
+        offset: intParam(
+          url.searchParams.get("offset"),
+          0,
+          Number.MAX_SAFE_INTEGER,
+        ),
+        limit: intParam(url.searchParams.get("limit"), 100, 5000),
+      });
+      return send(res, 200, { ...page, entries: page.entries.map(slimEntry) });
     }
     const detail = path.match(/^\/api\/tasks\/([^/]+)$/);
     if (detail && method === "GET") {
@@ -1218,7 +1264,7 @@ export function startServer(
     for (const c of clients) if (c.readyState === c.OPEN) c.send(data);
   };
   const off = ledger.onChange((m) => {
-    broadcast(m);
+    broadcast(m.type === "transcript" ? { ...m, entry: slimEntry(m.entry) } : m);
     if (m.type === "task" || m.type === "decision")
       broadcast({ type: "state", state: state() });
   });

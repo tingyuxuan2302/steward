@@ -2,6 +2,7 @@ import { Text, View, computed, effect, signal } from 'nsh'
 import { Button, Tab, Tooltip } from 'nsh/base'
 import type { TerminalSession } from '../../../protocol/src/index'
 import { getApi } from '../boot'
+import { ActionButton } from './ActionButton'
 import { dropTerminalSession, upsertTerminalSessions } from '../store'
 import { forgetTerminal } from '../terminal-cache'
 import { Icon } from './Icon'
@@ -52,8 +53,17 @@ export function ShellTab(props: {
   testID: string
   closeTestID: string
   onSelect: () => void
-  onClose: () => void
+  onClose: () => Promise<void>
 }) {
+  const closing = signal(false)
+  const close = async () => {
+    closing.set(true)
+    try {
+      await props.onClose()
+    } finally {
+      closing.set(false)
+    }
+  }
   return (
     <View class={`group flex-row items-center rounded-md ${props.active ? 'bg-control' : 'hover:bg-muted'}`}>
       <Tab
@@ -67,19 +77,19 @@ export function ShellTab(props: {
         <Text class={`max-w-48 text-xs line-clamp-1 ${props.active ? 'font-semibold text-foreground' : 'text-muted-foreground'}`}>{shellTitle(props.s())}</Text>
       </Tab>
       <View class="w-6 items-center pr-1">
-        <Button
+        <ActionButton icon
           testID={`${props.closeTestID}${props.s().id}`}
           accessibilityLabel="关掉这个终端"
-          onPress={() => props.onClose()}
+          onPress={close}
           tooltip={
             <Tooltip class="rounded-md border border-border bg-popover px-2 py-1 shadow-md">
               <Text class="text-xs text-popover-foreground">关掉这个终端，里面在跑的会一起结束</Text>
             </Tooltip>
           }
-          class={`h-5 w-5 items-center justify-center rounded hover:bg-muted ${props.active ? '' : 'hidden group-hover:flex'}`}
+          class={`h-5 w-5 items-center justify-center rounded hover:bg-muted ${props.active || closing() ? '' : 'hidden group-hover:flex'}`}
         >
           <Icon name="x" size={11} strokeWidth={2.5} />
-        </Button>
+        </ActionButton>
       </View>
     </View>
   )

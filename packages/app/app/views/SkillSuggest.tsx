@@ -9,11 +9,13 @@ import {
   untracked,
 } from "nsh";
 import { Button } from "nsh/base";
+import { Spinner } from "./Spinner";
 import type {
   ClaudeSession,
   SkillEntry,
 } from "../../../protocol/src/index";
 import { getApi } from "../boot";
+import type { SkillsAt } from "../net/api";
 import { formatAgo } from "../format";
 
 /** 最多列几条：再多就该接着打字筛了 */
@@ -74,18 +76,22 @@ export function filterSkills(list: SkillEntry[], q: string): SkillEntry[] {
     .map((x) => x.s);
 }
 
-/** 每个任务（工作目录不同，项目级 skill 不同）的清单只拉一次 */
+const keyOf = (at: SkillsAt) =>
+  "task" in at ? `task:${at.task}` : `path:${at.path}`;
+
+/** 每个任务 / worktree（工作目录不同，项目级 skill 不同）的清单只拉一次 */
 const cache = new Map<string, Promise<SkillEntry[]>>();
-function loadSkills(taskId: string): Promise<SkillEntry[]> {
-  let p = cache.get(taskId);
+function loadSkills(at: SkillsAt): Promise<SkillEntry[]> {
+  const key = keyOf(at);
+  let p = cache.get(key);
   if (!p) {
     p = getApi()
-      .skills(taskId)
+      .skills(at)
       .catch((e: unknown) => {
-        cache.delete(taskId);
+        cache.delete(key);
         throw e;
       });
-    cache.set(taskId, p);
+    cache.set(key, p);
   }
   return p;
 }
@@ -95,11 +101,13 @@ function loadSkills(taskId: string): Promise<SkillEntry[]> {
  * 已经打全了名字时回车直接交给输入框发送。
  */
 export function createSkillSuggest(opts: {
-  taskId: () => string;
+  at: () => SkillsAt;
   draft: () => string;
   setDraft: (v: string) => void;
   /** 给了才有 /resume：挑中一个会话后交给它导入 */
   onResume?: (s: ClaudeSession) => Promise<void>;
+  /** 这会儿别弹：↑↓ 正在翻发过的话，翻到一条斜杠命令不能被清单抢走上下键 */
+  muted?: () => boolean;
 }) {
   const all = signal<SkillEntry[]>(opts.onResume ? [RESUME] : []);
   const failed = signal<string | null>(null);
@@ -111,13 +119,13 @@ export function createSkillSuggest(opts: {
 
   const query = computed(() => slashQuery(opts.draft()));
   effect(() => {
-    const id = opts.taskId();
+    const at = opts.at();
     if (query() === null) return;
     untracked(() => {
       failed.set(null);
-      loadSkills(id)
+      loadSkills(at)
         .then((l) => {
-          if (opts.taskId() === id)
+          if (keyOf(opts.at()) === keyOf(at))
             all.set(opts.onResume ? [RESUME, ...l] : l);
         })
         .catch((e: unknown) =>
@@ -132,7 +140,10 @@ export function createSkillSuggest(opts: {
   });
   const open = computed(
     () =>
-      !picking() && query() !== null && dismissedFor() !== opts.draft(),
+      !picking() &&
+      !opts.muted?.() &&
+      query() !== null &&
+      dismissedFor() !== opts.draft(),
   );
   effect(() => {
     void query();
@@ -298,7 +309,12 @@ export function SkillSuggestList(props: {
                       i() === s.active() ? "bg-muted" : ""
                     }`}
                   >
-                    <View class="flex-row items-baseline gap-3">
+                    <View class="flex-row items-center gap-3">
+                      <View class={s.importing() === it().id ? "" : "hidden"}>
+                        <If when={s.importing() === it().id}>
+                          <Spinner />
+                        </If>
+                      </View>
                       <Text class="line-clamp-1 flex-1 text-sm text-foreground">
                         {s.importing() === it().id
                           ? `导入中… ${it().title}`
@@ -332,10 +348,10 @@ export function SkillSuggestList(props: {
           else={
             <Text class="px-3 py-2 text-xs text-muted-foreground">
               {s.failed()
-                ? `skill 清单没拉到：${s.failed()}`
+                ? `命令清单没拉到：${s.failed()}`
                 : s.loaded()
-                  ? "没有匹配的 skill"
-                  : "加载 skill…"}
+                  ? "没有匹配的命令或 skill"
+                  : "加载命令和 skill…"}
             </Text>
           }
         >

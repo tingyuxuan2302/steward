@@ -1,6 +1,6 @@
 // Meegle 需求一键开发：先让 agent 按 bo-meegle-dev-kickstart 读需求、出 TODO、按规范起分支名，用 propose_dev 交你确认；
 // 你在「待你决定」里确认后，agentd 建 worktree、在里面另起任务开发（见 decisions.ts 的 startDev）。
-import type { MeegleItem, Task, Worktree } from '@personal-agent/protocol'
+import { isShelved, type MeegleItem, type Task, type Worktree } from '@personal-agent/protocol'
 import type { Ledger } from '../ledger/ledger.js'
 import { continueMain, type ContinueDeps } from '../stories.js'
 
@@ -88,7 +88,7 @@ export function withWork(items: MeegleItem[], ledger: Pick<Ledger, 'latestTaskFo
     // 缺陷：挂在 meegle:<id> 上的（只派这一条时）和提示词里带着链接的（一次派多条时）取较新的
     const mentioned = i.kind === 'bug' ? (ledger.tasksMentioning(i.url).find((x) => mentionsBug(x.prompt, i.url)) ?? null) : null
     const t = mentioned && (!keyed || mentioned.createdAt > keyed.createdAt) ? mentioned : keyed
-    return { ...i, work: t ? { taskId: t.id, status: t.status } : null }
+    return { ...i, work: t ? { taskId: t.id, status: t.status, ...(isShelved(t) ? { shelved: true } : {}) } : null }
   })
 }
 

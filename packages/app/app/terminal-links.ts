@@ -41,7 +41,7 @@ export function textWidth(s: string): number {
 }
 
 /** 去掉粘在网址后面的标点；右括号只在没有左括号配对时去掉 */
-function trimUrl(url: string): string {
+export function trimUrl(url: string): string {
   let u = url
   for (;;) {
     const last = u[u.length - 1]

@@ -1,13 +1,14 @@
 // 用户回答「待你决定」：发送 / 让它继续 / 忽略。
 import { existsSync } from "node:fs";
-import type {
-  Decision,
-  Task,
-  Workspace,
-  WorkspaceRequest,
+import {
+  IGNORED_MARK,
+  type Decision,
+  type Task,
+  type Workspace,
+  type WorkspaceRequest,
 } from "@personal-agent/protocol";
 import type { Ledger } from "./ledger/ledger.js";
-import { repliedSummary } from "./runner/turn-end.js";
+import { ownOpenTodos, repliedSummary } from "./runner/turn-end.js";
 import { addressed, addresseeOf, unsigned } from "./agent/tools.js";
 import { watchReplies } from "./slack/dm-wait.js";
 import { kickstartDevLines, meegleIdOfKey } from "./meegle/develop.js";
@@ -65,7 +66,26 @@ async function settled(
 
 const now = () => new Date().toISOString();
 
+/** 正在处理的待决定：新开 worktree 要 fetch、检出，期间卡片还是 pending，不能让同一张卡再被处理一次 */
+const answering = new WeakMap<Ledger, Set<string>>();
+
+/** 同一张卡一次只处理一个回答；失败了放开，可以再点 */
 export async function answerDecision(
+  ...args: Parameters<typeof processAnswer>
+): Promise<Decision> {
+  const [id, , { ledger }] = args;
+  const ids = answering.get(ledger) ?? new Set<string>();
+  answering.set(ledger, ids);
+  if (ids.has(id)) throw new Error("这条正在处理，等它完成");
+  ids.add(id);
+  try {
+    return await processAnswer(...args);
+  } finally {
+    ids.delete(id);
+  }
+}
+
+async function processAnswer(
   id: string,
   answer: NonNullable<Decision["answer"]>,
   deps: DecisionDeps,
@@ -127,14 +147,11 @@ export async function answerDecision(
     deps.queue.enqueue(
       ledger.requeueWithPrompt(task.id, instructPrompt(d, answer.text!)),
     );
+  } else if (answer.action === "send") {
+    settleTask(ledger, task.id, `已按你确认的内容回复：${d.question}`);
   } else {
-    settleTask(
-      ledger,
-      task.id,
-      answer.action === "send"
-        ? `已按你确认的内容回复：${d.question}`
-        : `已忽略：${d.question}`,
-    );
+    // 忽略只关这张卡，它留给你的待办不跟着消失
+    settleTask(ledger, task.id, `${IGNORED_MARK}${d.question}`, true);
   }
   return answered;
 }
@@ -160,12 +177,12 @@ export function instructPrompt(d: Decision, text: string): string {
 
 /**
  * 「去问人」默认由它代发，不是让我自己去问：来源会话里的人走 reply_slack，
- * 其余的人私信（send_slack_message 发私信 agentd 会自动登记等回复，对方回了接着这个会话）。
+ * 其余的人私信（slack_send_message 发私信 agentd 会自动登记等回复，对方回了接着这个会话）。
  */
 function askPersonRule(hasSource: boolean): string {
   const where = hasSource
-    ? "要问的人就在来源会话里，用 reply_slack 在来源会话里问；不在来源会话里，先用 slack_search_users 查到对方，再用 mcp__agent__send_slack_message 私信问。"
-    : "用 slack_search_users 查到对方，再用 mcp__agent__send_slack_message 私信问。";
+    ? "要问的人就在来源会话里，用 reply_slack 在来源会话里问；不在来源会话里，先用 slack_search_users 查到对方，再用 Slack 插件的 slack_send_message 私信问。"
+    : "用 slack_search_users 查到对方，再用 Slack 插件的 slack_send_message 私信问。";
   return [
     "- 某个问题我的回答是去问人（「我去问 XX」「问下 XX」「先问对方」这类）：由你替我去问，不要把问题留给我。先别重新提案。",
     `  ${where}同一个人的几个问题合成一条消息问清楚（带上背景和候选项），然后调用 wait_for_reply 结束本轮；对方回了会接着这个会话叫你继续，再把答复并进方案重新 propose_dev。`,
@@ -257,8 +274,8 @@ async function startDev(
     "- 改完跑这个仓库的类型检查 / 相关测试，能跑就跑。",
     "- 不要 commit、不要 push、不要发 canary；改动留在工作区给我看。",
     d.replyTarget
-      ? "- 不要主动在 Slack 等地方对外发消息，要回对方的话写在总结里；我明确让你回复时，用 reply_slack 回到来源消息。我明确让你发给别人（私信、别的频道）时，用 mcp__agent__send_slack_message 发，终端会弹确认框等我点头。"
-      : "- 不要主动在 Slack 等地方对外发消息，要回对方的话写在总结里；我明确让你发时，用 mcp__agent__send_slack_message 发，终端会弹确认框等我点头。",
+      ? "- 不要主动在 Slack 等地方对外发消息，要回对方的话写在总结里；我明确让你回复时，用 reply_slack 回到来源消息。我明确让你发给别人（私信、别的频道）时，用 Slack 插件的 slack_send_message 发，终端会弹确认框等我点头。"
+      : "- 不要主动在 Slack 等地方对外发消息，要回对方的话写在总结里；我明确让你发时，用 Slack 插件的 slack_send_message 发，终端会弹确认框等我点头。",
     "- 最终回复：第一行一句话概括结果；然后「改了什么」逐个文件列出；「怎么验证的」；「还需要你做」（review、提交、回复对方等）。",
   );
   const meegleId = meegleIdOfKey(origin?.objectKey);
@@ -345,13 +362,28 @@ function closeForDev(
  * 等决定的任务没有别的待决定了，就收尾成 done。
  * 走到这里都是你已经处理过它（确认、发送、忽略、亲自回了、另派了任务），算你看过，不再进「待你处理」
  */
-function settleTask(ledger: Ledger, taskId: string, summary: string): void {
+function settleTask(
+  ledger: Ledger,
+  taskId: string,
+  summary: string,
+  /** 还有没勾的待办就记成「待你跟进」，勾完才算完成 */
+  keepTodos = false,
+): void {
   const task = ledger.getTask(taskId);
   if (!task || task.status !== "waiting_decision") return;
   if (
     ledger.listDecisions({ status: "pending" }).some((x) => x.taskId === taskId)
   )
     return;
+  const todo = keepTodos ? ownOpenTodos(ledger, taskId)[0] : undefined;
+  if (todo) {
+    ledger.updateTask(taskId, {
+      status: "waiting_you",
+      summary: `待你跟进：${todo.title.replace(/^跟进：/, "")}`,
+      finishedAt: now(),
+    });
+    return;
+  }
   ledger.updateTask(taskId, {
     status: "done",
     summary,

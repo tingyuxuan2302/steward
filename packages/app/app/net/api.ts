@@ -14,6 +14,9 @@ export class ApiError extends Error {
   }
 }
 
+/** 列哪儿的 skill：已有的任务，或还没有任务的 worktree */
+export type SkillsAt = { task: string } | { path: string }
+
 export interface Api {
   state(): Promise<AgentState>
   activity(before?: number): Promise<ActivityItem[]>
@@ -36,8 +39,6 @@ export interface Api {
   dismissTask(id: string): Promise<Task>
   /** 做完了等你过目的任务；老版本 agentd 没有 */
   unreviewedTasks(): Promise<Task[]>
-  /** 做完的任务你看过了：从「待你处理」挪进「已完成」；老版本 agentd 没有 */
-  reviewTasks(ids: string[]): Promise<Task[]>
   /** 在等别人回话的任务不用再等了：记为做完 */
   finishWaiting(id: string): Promise<Task>
   /** 撤回完成：「已完成」的任务回到你记为完成之前的状态 */
@@ -46,8 +47,8 @@ export interface Api {
   searchTasks(q: string, before?: string): Promise<Task[]>
   task(id: string): Promise<TaskDetail>
   transcript(id: string, offset: number, limit?: number): Promise<TranscriptPage>
-  /** workspace 不给就在 agentd 的默认目录（家目录）里跑；slack 是绑定的 Slack 消息链接，agent 用 reply_slack 回到那里 */
-  createTask(prompt: string, workspace?: WorkspaceRequest | null, slack?: string | null, clientId?: string | null, side?: boolean): Promise<Task>
+  /** workspace 不给就在 agentd 的默认目录（家目录）里跑；slack 是绑定的 Slack 消息链接，agent 用 reply_slack 回到那里；model 不给就用默认模型 */
+  createTask(prompt: string, workspace?: WorkspaceRequest | null, slack?: string | null, clientId?: string | null, side?: boolean, model?: string | null): Promise<Task>
   /** config.yaml 里仓库的全部 worktree；老版本 agentd 没有这个接口 */
   worktrees(): Promise<Worktree[]>
   /** Slack 需求群绑定的 Meegle 需求号；老版本 agentd 没有这个接口 */
@@ -59,9 +60,9 @@ export interface Api {
   cancel(id: string): Promise<{ ok: boolean }>
   /** 出错、中断或取消的任务重新跑：会话开起来过就接着跑，没开起来就从头跑原来的话 */
   retryTask(id: string): Promise<Task>
-  /** 需求完成：相关的卡片、待办、在等的一起收掉；kept 是留着的未到点提醒条数。还有对话在跑时 409 */
-  finishStory(id: string): Promise<{ kept: number; stories: Record<string, StoryInfo> }>
-  /** 撤回「需求完成」 */
+  /** 一件事「确认完成」：名下的对话、待办、在等的一起收掉；kept 是还没到点、留着的提醒 */
+  finishThing(thing: { storyId: string | null; taskIds: string[]; todoIds: string[] }): Promise<{ kept: number; stories: Record<string, StoryInfo> }>
+  /** 撤回需求的「确认完成」 */
   reopenStory(id: string): Promise<{ kept: number; stories: Record<string, StoryInfo> }>
   /** 换任务的模型；applied 说明何时生效（终端开着且空闲时立即重起 claude） */
   setTaskModel(id: string, model: string): Promise<{ task: Task; applied: 'next-run' | 'after-turn' | 'restarted' }>
@@ -72,9 +73,10 @@ export interface Api {
   /** 对话模式发一句话：终端开着就打进去回车，关了就带着它接着会话重起 */
   sendMessage(id: string, text: string): Promise<{ ok: boolean; result: 'sent' | 'resumed' }>
   /** 原样按键发给开着的 claude 终端（Esc 打断、数字选选项） */
-  sendKeys(id: string, keys: string): Promise<{ ok: boolean }>
-  /** 对话输入框打「/」时可调起的 skill 和命令（含任务所在目录的项目级）；老版本 agentd 没有这个接口 */
-  skills(taskId: string): Promise<SkillEntry[]>
+  /** dialog：答的是哪个框（terminalDialog.at），框已经换了 agentd 会拒绝，免得按到别的上面 */
+  sendKeys(id: string, keys: string, dialog?: string): Promise<{ ok: boolean }>
+  /** 输入框打「/」时可调起的 skill 和命令（含所在目录的项目级）；还没有任务的新对话给 worktree 路径。老版本 agentd 没有这个接口 */
+  skills(at: SkillsAt): Promise<SkillEntry[]>
   /** 本机 claude 存过、还没挂在任务上的会话，新的在前（输入框 /resume 挑一个接着聊）；老版本 agentd 没有这个接口 */
   claudeSessions(): Promise<ClaudeSession[]>
   /** 把一个已有的 claude 会话导入成任务：agentd 带钩子 --resume 重起它，返回这个任务（已经导过的直接还那条） */
@@ -169,14 +171,13 @@ export function createApi(o: { baseUrl: string; token: string }): Api {
     finishWaiting: (id) => call('POST', `/api/tasks/${encodeURIComponent(id)}/finish`),
     reopenTask: (id) => call('POST', `/api/tasks/${encodeURIComponent(id)}/reopen`),
     unreviewedTasks: () => call('GET', '/api/tasks?unreviewed=1'),
-    reviewTasks: (ids) => call('POST', '/api/tasks/review', { ids }),
     searchTasks: (q, before) =>
       call('GET', `/api/tasks?limit=${HISTORY_PAGE}${q ? `&q=${encodeURIComponent(q)}` : ''}${before ? `&before=${encodeURIComponent(before)}` : ''}`),
     task: (id) => call('GET', `/api/tasks/${encodeURIComponent(id)}`),
     transcript: (id, offset, limit = 100) => call('GET', `/api/tasks/${encodeURIComponent(id)}/transcript?offset=${offset}&limit=${limit}`),
-    createTask: (prompt, workspace, slack, clientId, side) =>
-      call('POST', '/api/tasks', { prompt, ...(workspace ? { workspace } : {}), ...(slack ? { slack } : {}), ...(clientId ? { clientId } : {}), ...(side ? { side } : {}) }),
-    finishStory: (id) => call('POST', `/api/stories/${encodeURIComponent(id)}/finish`),
+    createTask: (prompt, workspace, slack, clientId, side, model) =>
+      call('POST', '/api/tasks', { prompt, ...(workspace ? { workspace } : {}), ...(slack ? { slack } : {}), ...(clientId ? { clientId } : {}), ...(side ? { side } : {}), ...(model ? { model } : {}) }),
+    finishThing: (thing) => call('POST', '/api/things/finish', thing),
     reopenStory: (id) => call('POST', `/api/stories/${encodeURIComponent(id)}/reopen`),
     worktrees: () => call('GET', '/api/worktrees'),
     channelMeegleIds: (channel) => call('GET', `/api/slack/channel-meegle?channel=${encodeURIComponent(channel)}`),
@@ -188,8 +189,8 @@ export function createApi(o: { baseUrl: string; token: string }): Api {
     closeTerminal: (id) => call('POST', `/api/tasks/${encodeURIComponent(id)}/terminal/close`),
     reopenTerminal: (id) => call('POST', `/api/tasks/${encodeURIComponent(id)}/terminal/open`),
     sendMessage: (id, text) => call('POST', `/api/tasks/${encodeURIComponent(id)}/message`, { text }),
-    sendKeys: (id, keys) => call('POST', `/api/tasks/${encodeURIComponent(id)}/message`, { keys }),
-    skills: (taskId) => call('GET', `/api/skills?task=${encodeURIComponent(taskId)}`),
+    sendKeys: (id, keys, dialog) => call('POST', `/api/tasks/${encodeURIComponent(id)}/message`, { keys, ...(dialog ? { dialog } : {}) }),
+    skills: (at) => call('GET', 'task' in at ? `/api/skills?task=${encodeURIComponent(at.task)}` : `/api/skills?path=${encodeURIComponent(at.path)}`),
     claudeSessions: () => call('GET', '/api/claude-sessions'),
     importClaudeSession: (sessionId) => call('POST', '/api/claude-sessions/import', { sessionId }),
     confirmTool: (id, allow, edited, form) =>

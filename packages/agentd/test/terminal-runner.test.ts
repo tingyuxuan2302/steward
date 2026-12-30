@@ -21,6 +21,7 @@ import { Ledger, INTERRUPTED_ERROR } from "../src/ledger/ledger.js";
 import { ensureDataDir, resolvePaths } from "../src/paths.js";
 import { HookHub } from "../src/pty/hooks.js";
 import {
+  spawnProblem,
   Terminals,
   type PtyProc,
   type PtySpawn,
@@ -33,7 +34,11 @@ import {
   modelOf,
   needsCompact,
   STARTUP_BLOCKED_ERROR,
+  STUCK_ERROR,
   stripAnsi,
+  PANEL_TEXT,
+  pendingDialog,
+  terminalDialog,
   TerminalRunner,
 } from "../src/runner/terminal-runner.js";
 
@@ -118,6 +123,9 @@ const sessionPath = (cwd: string, sid: string) =>
     `${sid}.jsonl`,
   );
 
+/** 设了就让起进程这一步直接报错 */
+let spawnError: string | null = null;
+
 function makeRunner(
   o: {
     startupTimeoutMs?: number;
@@ -125,11 +133,13 @@ function makeRunner(
     blockedRetryMs?: number;
     blockedMaxMs?: number;
     dialogCheckMs?: number;
+    goalCheckMs?: number;
     compact?: (o: CompactOptions) => Promise<string | null>;
     startNow?: (t: Task) => void;
   } = {},
 ) {
   const spawn: PtySpawn = (file, args, opts) => {
+    if (spawnError) throw new Error(spawnError);
     const proc = new FakeProc();
     spawned.push({ file, args, cwd: opts.cwd, env: opts.env, proc });
     return proc;
@@ -149,6 +159,7 @@ function makeRunner(
     blockedRetryMs: o.blockedRetryMs,
     blockedMaxMs: o.blockedMaxMs,
     dialogCheckMs: o.dialogCheckMs ?? 5,
+    goalCheckMs: o.goalCheckMs,
     compact: o.compact,
     startNow: o.startNow,
   });
@@ -167,6 +178,7 @@ beforeEach(async () => {
   });
   hub = new HookHub();
   spawned = [];
+  spawnError = null;
   runner = makeRunner();
 });
 afterEach(async () => {
@@ -883,7 +895,7 @@ test("claude exiting before Stop fails the task; never submitting the prompt cou
   s.proc.exit(1);
   expect(await running).toMatchObject({
     status: "failed",
-    error: "claude 退出了（exit 1），没有给出结果",
+    error: "claude 没起来就退出了（exit 1），没有留下任何输出",
   });
   expect(terminals.info(t.id)).toEqual({ alive: false });
 
@@ -892,7 +904,7 @@ test("claude exiting before Stop fails the task; never submitting the prompt cou
   const r2 = await stuckRunner.run(t2, new AbortController());
   expect(r2).toMatchObject({
     status: "failed",
-    error: "claude 没有开始执行：打开终端看看卡在哪个界面",
+    error: STUCK_ERROR,
   });
   // 留着给你看
   expect(terminals.alive(t2.id)).toBe(true);
@@ -1233,6 +1245,133 @@ test("起会话的目录被删了：接着说时建回空目录再 --resume；cl
   expect(output.join("")).toContain("claude 没起来就退出了（exit 1）");
 });
 
+test("接着说时 claude 起不来：原因记在任务上，没送到的话留着；能起来了再跑就送到", async () => {
+  const t = newTask();
+  ledger.updateTask(t.id, { status: "done", sessionId: "s-1" });
+  spawnError = "agentd 的安装目录不在了（/old）";
+  await expect(runner.say(t.id, "继续")).resolves.toBe("resumed");
+  await tick(20);
+  expect(ledger.getTask(t.id)).toMatchObject({
+    status: "failed",
+    error: "启动 claude 失败：agentd 的安装目录不在了（/old）",
+    resumePrompt: "继续",
+  });
+  await expect(runner.reopen(t.id)).rejects.toThrow("agentd 的安装目录不在了");
+
+  // 起来了但马上退出：把它留下的话带上
+  spawnError = null;
+  await runner.say(t.id, "继续");
+  const s = await started();
+  s.proc.emit("\x1b[31mNo conversation found with session ID: s-1\x1b[39m\r\n────\r\n");
+  s.proc.exit(1);
+  await tick(20);
+  expect(ledger.getTask(t.id)).toMatchObject({
+    status: "failed",
+    error: "claude 没起来就退出了（exit 1）：No conversation found with session ID: s-1",
+    resumePrompt: "继续",
+  });
+
+  await runner.say(t.id, "继续");
+  const s2 = await started(2);
+  expect(s2.args.slice(-2)).toEqual(["--", "继续"]);
+  await hub.handle(t.id, tokenOf(s2.args), "UserPromptSubmit", { prompt: "继续" });
+  expect(ledger.getTask(t.id)).toMatchObject({ status: "running", error: null, resumePrompt: null });
+});
+
+test("斜杠命令的面板（esc to close 等）也认得出来；正在跑的「esc to interrupt」不算", () => {
+  const box = (foot: string) => `──────\r\n Settings\r\n ❯ 1. Theme\r\n   2. Model\r\n\r\n ${foot}`;
+  for (const foot of ["Esc to close", "Enter to select · Esc to exit", "esc to go back"])
+    expect(terminalDialog(box(foot))?.text).toBe("Settings\n❯ 1. Theme\n2. Model");
+  expect(terminalDialog(box("esc to interrupt"))).toBeNull();
+});
+
+test("框里的命令很长时，末尾的选项也要留下来", () => {
+  const cmd = Array.from({ length: 40 }, (_, i) => ` │ echo 第 ${i} 行，凑长度凑长度凑长度凑长度`).join("\r\n");
+  const d = terminalDialog(
+    `──────\r\n Bash command\r\n${cmd}\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. No\r\n\r\n tab to amend · esc to cancel`,
+  )!;
+  expect(d.text.length).toBeLessThan(1100);
+  expect(d.text).toMatch(/^Bash command\n/);
+  expect(d.text).toMatch(/Do you want to proceed\?\n❯ 1\. Yes\n2\. No$/);
+});
+
+test("输入框旁边的「[ Start ] … esc to close」开工提示不算框，也不影响认真正的框", () => {
+  // 取自真实终端输出：一轮结束后重画输入区，最后画出这条提示
+  const hint =
+    "\x1b[?25l\x1b[H\r\x1b[130C\x1b[7B\x1b[100m\x1b[94m\x1b[1m[ Start ]  \x1b[22m\x1b[37menter to start · → to comment · esc to close\x1b[39m\x1b[49m\x1b[14;1H\x1b[11;3H\x1b[?25h\x1b(B\x0f\x1b[?2004h\x1b[?1000h";
+  const idle =
+    "\x1b[37m\x1b[2m✻\x1b[3GBrewed for 14s · done 11:40 AM\x1b[22m\x1b[39m\r\x1b[3B❯\xa0\r\x1b[47C\x1b[3B\x1b[K";
+  expect(terminalDialog(idle + hint)).toBeNull();
+  expect(pendingDialog(idle + hint)).toBeNull();
+
+  const box = "──────\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. No\r\n\r\n Esc to cancel";
+  const text = "Do you want to proceed?\n❯ 1. Yes\n2. No";
+  // 框开着时提示被重画：框还在
+  expect(terminalDialog(box + hint)?.text).toBe(text);
+  expect(terminalDialog(hint + box)?.text).toBe(text);
+  // 框关掉、输入区重画之后只剩提示
+  expect(terminalDialog(box + idle + hint)).toBeNull();
+});
+
+test("起进程前先查清楚缺了什么", () => {
+  expect(spawnProblem(process.execPath, root, root)).toBeNull();
+  expect(spawnProblem(process.execPath, root, join(root, "gone"))).toContain("安装目录不在了");
+  expect(spawnProblem(join(root, "claude"), root, root)).toContain("找不到");
+  expect(spawnProblem(process.execPath, join(root, "gone"), root)).toContain("目录不存在");
+});
+
+test("后台活跑完的通知、别的会话发来的消息叫醒它：不算你推进，卡片留着；你自己说话才作废", async () => {
+  const t = newTask();
+  const running = runner.run(t, new AbortController());
+  const s = await started();
+  const token = tokenOf(s.args);
+  await hub.handle(t.id, token, "UserPromptSubmit", {});
+  const d = ledger.createDecision({
+    taskId: t.id,
+    question: "登录态过期了，帮我登录一下？",
+    context: "c",
+    suggestion: null,
+    replyTarget: null,
+  });
+  await hub.handle(t.id, token, "Stop", { last_assistant_message: "等你登录" });
+  expect(await running).toMatchObject({ status: "waiting_decision" });
+  for (const prompt of [
+    "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>",
+    '<cross-session-message from="uds:/tmp/1.sock" from-name="x">对方回了</cross-session-message>',
+  ]) {
+    await hub.handle(t.id, token, "UserPromptSubmit", { prompt });
+    expect(ledger.getTask(t.id)!.status).toBe("running");
+    expect(ledger.getDecision(d.id)!.status).toBe("pending");
+    await hub.handle(t.id, token, "Stop", { last_assistant_message: "没影响" });
+    expect(ledger.getTask(t.id)!.status).toBe("waiting_decision");
+  }
+  // 你的话里只是提到这个标签，照样算你说的
+  await hub.handle(t.id, token, "UserPromptSubmit", {
+    prompt: "登好了，忽略刚才的 <task-notification>",
+  });
+  expect(ledger.getDecision(d.id)!.answer).toMatchObject({ action: "superseded" });
+});
+
+test("启动确认框由 agentd 替你答掉：不会先摆出一张卡片又消失", async () => {
+  const t = newTask();
+  void runner.run(t, new AbortController());
+  const s = await started();
+  const seen: unknown[] = [];
+  const update = ledger.updateTask.bind(ledger);
+  ledger.updateTask = (id, p) => {
+    if (p.terminalDialog) seen.push(p.terminalDialog);
+    return update(id, p);
+  };
+  s.proc.emit(
+    "──────\r\n Trust this folder?\r\n ❯ 1. No, exit\r\n   2. Yes, I trust this folder\r\n\r\n Enter to confirm · Esc to cancel",
+  );
+  await tick(400);
+  expect(s.proc.written).toEqual(["\x1b[B\r"]);
+  s.proc.emit("\x1b[2J ✻ Welcome to Claude Code, how can I help you today");
+  await tick(50);
+  expect(seen).toEqual([]);
+});
+
 test("contextTokensOf 把输入、缓存读写和输出加起来", async () => {
   const { contextTokensOf } = await import("../src/runner/terminal-runner.js");
   const m = {
@@ -1337,14 +1476,15 @@ test("上下文过半时在对话里发话：不等压缩就返回，话留在�
   await expect(runner.say(t.id, "你继续做")).resolves.toBe("resumed");
   expect(calls).toHaveLength(1);
   expect(spawned).toHaveLength(0);
-  expect(ledger.getTask(t.id)).toMatchObject({ status: "queued", resumePrompt: "你继续做" });
+  expect(ledger.getTask(t.id)).toMatchObject({ status: "queued", queuedFor: "compacting", resumePrompt: "你继续做" });
   await expect(runner.say(t.id, "顺便看下文案")).resolves.toBe("resumed");
+  expect(ledger.getTask(t.id)!.queuedFor).toBe("compacting");
   expect(calls).toHaveLength(1);
 
   release(null);
   const s = await started();
   expect(s.args.slice(-2)).toEqual(["--", "你继续做\n\n顺便看下文案"]);
-  expect(ledger.getTask(t.id)!.status).toBe("running");
+  expect(ledger.getTask(t.id)).toMatchObject({ status: "running", queuedFor: null });
   await hub.handle(t.id, tokenOf(s.args), "UserPromptSubmit", {});
   expect(ledger.getTask(t.id)!.resumePrompt).toBeNull();
   await hub.handle(t.id, tokenOf(s.args), "Stop", { last_assistant_message: "好了" });
@@ -1568,4 +1708,114 @@ test("an MCP form goes away when claude stops waiting; ones the chat cannot draw
   await terminals.kill(t.id);
   await expect(last).resolves.toEqual({});
   expect(ledger.getTask(t.id)!.pendingConfirm).toBeNull();
+});
+
+/** 起一个会话并跑完第一轮，返回往会话日志写一行的函数 */
+async function firstRound() {
+  const t = newTask();
+  const first = runner.run(t, new AbortController());
+  const s = await started();
+  const token = tokenOf(s.args);
+  const sid = s.args[s.args.indexOf("--session-id") + 1];
+  const file = sessionPath("/work/repo", sid);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, "");
+  await hub.handle(t.id, token, "UserPromptSubmit", { session_id: sid, transcript_path: file });
+  await hub.handle(t.id, token, "Stop", { last_assistant_message: "第一轮" });
+  await first;
+  const line = (x: unknown) => appendFileSync(file, JSON.stringify(x) + "\n");
+  return { t, s, token, line, status: () => ledger.getTask(t.id)!.status };
+}
+const goal = (met: boolean, sentinel = false) => ({
+  type: "attachment",
+  attachment: { type: "goal_status", met, ...(sentinel ? { sentinel } : {}) },
+});
+
+test("/goal 没达成时 Stop 不算做完，核对达成了才收尾", async () => {
+  const { t, token, line, status } = await firstRound();
+  line(goal(false, true));
+  await hub.handle(t.id, token, "UserPromptSubmit", { prompt: "Goal set: x" });
+  await hub.handle(t.id, token, "Stop", { last_assistant_message: "做了一半" });
+  expect(status()).toBe("running");
+  line(goal(false));
+  await tick(700);
+  expect(status()).toBe("running");
+  await hub.handle(t.id, token, "Stop", { last_assistant_message: "全做完了" });
+  expect(status()).toBe("running");
+  line(goal(true));
+  await tick(700);
+  expect(ledger.getTask(t.id)).toMatchObject({ status: "done", result: "全做完了" });
+});
+
+test("/goal 迟迟没有核对结果照常收尾；之后发现没达成、还在接着干，就拉回执行中", async () => {
+  runner = makeRunner({ goalCheckMs: 50 });
+  const { t, token, line, status } = await firstRound();
+  line(goal(false, true));
+  await hub.handle(t.id, token, "UserPromptSubmit", { prompt: "Goal set: x" });
+  await hub.handle(t.id, token, "Stop", { last_assistant_message: "一半" });
+  await tick(120);
+  expect(status()).toBe("done");
+  line(goal(false));
+  await tick(700);
+  expect(status()).toBe("running");
+});
+
+test("终端关着时发本地命令（/context）：有输出就收尾，不当成卡住；结果保留上一轮的", async () => {
+  const { t, line, status } = await firstRound();
+  await terminals.kill(t.id);
+  await expect(runner.say(t.id, "/context")).resolves.toBe("resumed");
+  const s2 = await started(2);
+  expect(s2.args.slice(-2)).toEqual(["--", "/context"]);
+  line({ type: "system", subtype: "local_command", content: "<local-command-stdout>用了 13%</local-command-stdout>" });
+  await tick(700);
+  expect(status()).toBe("running");
+  await tick(1700);
+  expect(ledger.getTask(t.id)).toMatchObject({ status: "done", result: "第一轮", resumePrompt: null });
+});
+
+test("终端关着时发开面板的命令（/mcp）：面板出来就收尾", async () => {
+  const { t, status } = await firstRound();
+  await terminals.kill(t.id);
+  await runner.say(t.id, "/mcp");
+  const s2 = await started(2);
+  s2.proc.emit("──────\r\n ❯ \r\n ⏵⏵ bypass permissions on\r\n▔▔▔▔▔▔▔▔▔▔▔▔\r\n MCP servers\r\n ❯ agent\r\n");
+  await tick(50);
+  expect(status()).toBe("done");
+  // 面板摆进对话；底栏被动画刷走了也还在
+  expect(ledger.getTask(t.id)!.terminalDialog?.text).toBe(PANEL_TEXT);
+  s2.proc.emit("x".repeat(9000));
+  await tick(20);
+  expect(ledger.getTask(t.id)!.terminalDialog?.text).toBe(PANEL_TEXT);
+  // 你自己按 Esc 关了：卡片跟着收
+  s2.proc.emit("\r\n ❯ \r\n ⏵⏵ bypass permissions on");
+  await tick(20);
+  expect(ledger.getTask(t.id)!.terminalDialog).toBeNull();
+  expect(ledger.getTask(t.id)!.resumePrompt).toBeNull();
+});
+
+test("上一条斜杠命令的面板还开着：再说话先按 Esc 关掉；命令有了输出、普通的话、路径都不按", async () => {
+  const { t, s, line } = await firstRound();
+  await runner.say(t.id, "/usage");
+  await runner.say(t.id, "接着做");
+  expect(s.proc.written).toEqual([bracketed("/usage"), "\r", "\x1b", bracketed("接着做"), "\r"]);
+  s.proc.written.length = 0;
+  await runner.say(t.id, "/Users/x/a.png 看下");
+  await runner.say(t.id, "/context");
+  line({ type: "user", message: { content: "<local-command-stdout>ok</local-command-stdout>" } });
+  await tick(700);
+  await runner.say(t.id, "好");
+  expect(s.proc.written).not.toContain("\x1b");
+});
+
+test("上下文过半时你自己发 /compact：直接交给 claude，agentd 不先压一遍", async () => {
+  const compacts: string[] = [];
+  runner = makeRunner({ compact: async (o) => (compacts.push(o.sessionId), null) });
+  const { t, s } = await firstRound();
+  ledger.updateTask(t.id, { contextTokens: 900_000 });
+  await expect(runner.say(t.id, "/compact")).resolves.toBe("sent");
+  expect(s.proc.written[0]).toBe(bracketed("/compact"));
+  await terminals.kill(t.id);
+  await expect(runner.say(t.id, "/compact")).resolves.toBe("resumed");
+  await started(2);
+  expect(compacts).toEqual([]);
 });

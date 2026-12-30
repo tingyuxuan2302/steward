@@ -2,6 +2,7 @@
 import { keymap, mount } from 'nsh'
 import type { ClientMessage, StreamMessage } from '../protocol/src/index'
 import { Root } from './app/Root'
+import { restoreUserAvatar } from './app/avatar'
 import { startApp } from './app/boot'
 import type { StreamConn } from './app/net/stream'
 
@@ -11,6 +12,7 @@ interface FakeConn {
   wake: ((v: string | null) => void) | null
 }
 const conns: FakeConn[] = []
+void restoreUserAvatar()
 const deliver = (c: FakeConn, s: string) => {
   if (c.wake) {
     const w = c.wake
@@ -177,6 +179,13 @@ keymap.bind('ctrl+t', () => {
   ptyAlive.set('t1', false)
   push({ type: 'pty-state', id: 't1', terminal: { alive: false } })
 })
+
+// ctrl+y：story.test 里的 dev 任务又留了一条待办（同一件事多出一项）
+keymap.bind('ctrl+y', () =>
+  push({ type: 'todo', todo: { id: 'td9', taskId: 'dev', source: 'adhoc', from: null, title: '顺手记一条', detail: null, link: null, due: null, replyTarget: null, work: null, status: 'open', createdAt: at, doneAt: null } }),
+  // 光标在输入框里时也要收到
+  { when: 'always' },
+)
 
 void startApp({ loadToken: async () => 'tkn', connect: async () => conn(), retryDelay: () => 0 })
 mount(Root)

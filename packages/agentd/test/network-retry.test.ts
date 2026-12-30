@@ -7,6 +7,7 @@ import {
   anthropicReachable,
   isNetworkError,
   NetworkRetry,
+  RETRY_DELAYS_MS,
 } from "../src/network-retry.js";
 import { ensureDataDir, resolvePaths } from "../src/paths.js";
 import { parseAwake } from "../src/power.js";
@@ -18,6 +19,7 @@ import {
 let ledger: Ledger;
 let awake: boolean;
 let online: boolean;
+let now: number;
 let retried: string[];
 let nr: NetworkRetry;
 beforeEach(async () => {
@@ -26,8 +28,10 @@ beforeEach(async () => {
   ledger = Ledger.open(p);
   awake = online = true;
   retried = [];
+  now = Date.now();
   nr = new NetworkRetry({
     ledger,
+    now: () => now,
     awake: async () => awake,
     reachable: async () => online,
     retry: async (id) => {
@@ -52,6 +56,14 @@ test("只认断网类的错误", () => {
       "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)",
     ),
   ).toBe(true);
+  for (const e of [
+    "Your computer went to sleep mid-response. The response above may be incomplete.",
+    "Connection lost mid-response. The response above may be incomplete.",
+    "Connection dropped (ECONNRESET). A VPN, firewall, or security software can cause this.",
+    "The response stopped arriving. The response above may be incomplete.",
+    "Part of the response never arrived and no response was produced. Try again.",
+  ])
+    expect(isNetworkError(`API Error: ${e}`)).toBe(true);
   for (const e of [null, STUCK_ERROR, "终端已退出（exit 129）", "API Error: 400 bad request"])
     expect(isNetworkError(e)).toBe(false);
 });
@@ -69,7 +81,24 @@ test("没醒或没网时不动，恢复后重跑", async () => {
   expect(retried).toEqual([id]);
 });
 
-test("只自动重跑一次；做成过一轮后再断网还能再来一次", async () => {
+test("接上又断的隔一阵再试，间隔越来越长，试满次数为止", async () => {
+  const id = mk();
+  for (const [i, delay] of RETRY_DELAYS_MS.entries()) {
+    fail(id, STARTUP_BLOCKED_ERROR, now);
+    if (delay) {
+      now += delay - 1;
+      expect(await nr.tick()).toBe(0);
+      now += 1;
+    }
+    expect(await nr.tick()).toBe(1);
+    expect(retried).toHaveLength(i + 1);
+  }
+  fail(id, STARTUP_BLOCKED_ERROR, now);
+  now += 60 * 60_000;
+  expect(await nr.tick()).toBe(0);
+});
+
+test("做成过一轮就重新计数，再断网马上能重跑", async () => {
   const id = mk();
   fail(id);
   await nr.tick();
@@ -77,6 +106,15 @@ test("只自动重跑一次；做成过一轮后再断网还能再来一次", as
   expect(await nr.tick()).toBe(0);
   ledger.updateTask(id, { status: "done" });
   fail(id);
+  expect(await nr.tick()).toBe(1);
+});
+
+test("旧版只存了时间的标记算重跑过一次", async () => {
+  const id = mk();
+  fail(id);
+  ledger.setCursor(`network-retry:${id}`, new Date(now).toISOString());
+  expect(await nr.tick()).toBe(0);
+  now += RETRY_DELAYS_MS[1];
   expect(await nr.tick()).toBe(1);
 });
 

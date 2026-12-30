@@ -14,8 +14,8 @@ import {
 } from "../decisions.js";
 import type { Ledger } from "../ledger/ledger.js";
 import type { Paths } from "../paths.js";
-import { loadPlaybooks } from "../playbooks.js";
-import { routeSlack, slackObjectKey } from "../router.js";
+import { loadPlaybooks, type Playbook } from "../playbooks.js";
+import { findSlackPlaybook, routeSlack, slackObjectKey } from "../router.js";
 import { SlackSource } from "../sources/slack.js";
 import {
   SlackClient,
@@ -56,7 +56,12 @@ interface Pending {
   /** 第一条攒进来的时间 */
   first: number;
   last: number;
+  /** 到点了但剧本读不到，先留着 */
+  held?: boolean;
 }
+
+/** 攒着的消息存在这个游标里：事件表已经记过它们，进程没了不会再收到第二次 */
+const PENDING_CURSOR = "slack.pending";
 
 /** 收件箱里正文最多显示这么长 */
 const INBOX_TEXT_MAX = 200;
@@ -100,7 +105,31 @@ export class SlackPoller {
   private pending = new Map<string, Pending>();
   now: () => number = Date.now;
 
-  constructor(private deps: SlackPollerDeps) {}
+  constructor(private deps: SlackPollerDeps) {
+    try {
+      const saved = JSON.parse(deps.ledger.getCursor(PENDING_CURSOR) ?? "[]");
+      this.pending = new Map(saved as [string, Pending][]);
+    } catch {
+      // 存坏了就从空的开始，不影响收新消息
+    }
+  }
+
+  private savePending(): void {
+    this.deps.ledger.setCursor(
+      PENDING_CURSOR,
+      JSON.stringify([...this.pending]),
+    );
+  }
+
+  /** 没处理成的放回去；这期间同一会话又来了新消息就并在一起 */
+  private putBack(key: string, p: Pending): void {
+    const newer = this.pending.get(key);
+    const msgs = [...p.msgs];
+    for (const m of newer?.msgs ?? [])
+      if (!msgs.some((x) => x.ts === m.ts)) msgs.push(m);
+    this.pending.set(key, { ...p, msgs, last: newer?.last ?? p.last });
+    this.savePending();
+  }
 
   status(): AgentState["slack"] {
     return this.current;
@@ -146,6 +175,7 @@ export class SlackPoller {
       await this.route(await source.poll());
       await this.route(await this.watchThreads());
       await this.checkOwnReplies();
+      await this.readPlaybooks();
       this.markOk();
     } catch (e) {
       this.markError(e);
@@ -153,6 +183,17 @@ export class SlackPoller {
   }
 
   private playbookErrors: string[] = [];
+  /** 当前的 error 是剧本的问题，不是连接的问题 */
+  private playbookAlert = false;
+
+  private async readPlaybooks() {
+    const { playbooks, errors } = await loadPlaybooks(
+      join(this.deps.paths.root, "playbooks"),
+    );
+    this.playbookErrors = errors;
+    return playbooks;
+  }
+
   /** 这一轮连的后端 key：认证失败时 conn 还没建起来，靠它判断该提示哪种登录 */
   private targetKey: string | null = null;
 
@@ -161,15 +202,24 @@ export class SlackPoller {
     const base = this.conn.label
       ? `${this.conn.label} · ${this.conn.team}`
       : this.conn.team;
-    this.current = {
-      status: "ok",
-      detail: this.playbookErrors.length
-        ? `剧本有误：${this.playbookErrors.join("；")}`
-        : base,
-    };
+    const held = [...this.pending.values()].filter((p) => p.held).length;
+    // 客户端只在 error 时才提示，剧本的问题也得算 error，不然消息没人处理却看着一切正常
+    const problems = [
+      ...(this.playbookErrors.length
+        ? [`剧本有误：${this.playbookErrors.join("；")}`]
+        : held
+          ? ["没有可用的剧本"]
+          : []),
+      ...(held ? [`${held} 个会话的消息先留着，剧本恢复后自动处理`] : []),
+    ];
+    this.playbookAlert = problems.length > 0;
+    this.current = problems.length
+      ? { status: "error", detail: problems.join("；") }
+      : { status: "ok", detail: base };
   }
 
   private markError(e: unknown): void {
+    this.playbookAlert = false;
     {
       if (e instanceof SlackError && e.retryAfter)
         this.backoffUntil = this.now() + e.retryAfter * 1000;
@@ -200,6 +250,7 @@ export class SlackPoller {
 
   /** 外部报告的错误（如实时监听断开）；login 为登录失效时要跑的命令 */
   reportError(detail: string, login?: string): void {
+    this.playbookAlert = false;
     this.current = { status: "error", detail, ...(login ? { login } : {}) };
   }
 
@@ -271,6 +322,7 @@ export class SlackPoller {
         );
         p.last = this.now();
         this.pending.set(key, p);
+        this.savePending();
       }
     }
     await this.flushDue();
@@ -487,6 +539,7 @@ export class SlackPoller {
         receivedAt: new Date(p.first).toISOString(),
         startsAt: blocker ? null : new Date(p.last + wait).toISOString(),
         blockedBy: blocker?.id ?? null,
+        ...(p.held ? { held: true } : {}),
       };
     });
   }
@@ -503,109 +556,148 @@ export class SlackPoller {
           !this.waitBusy(key)),
     );
     if (!due.length) return 0;
-    const { playbooks, errors } = await loadPlaybooks(
-      join(this.deps.paths.root, "playbooks"),
-    );
-    this.playbookErrors = errors;
+    const playbooks = await this.readPlaybooks();
     let n = 0;
     for (const [key, p] of due) {
+      // 读剧本、处理前面几个会话时，另一次 flush 可能已经拿走了这个会话
+      if (this.pending.get(key) !== p) continue;
       this.pending.delete(key);
-      const first = p.msgs[0];
-      const last = p.msgs[p.msgs.length - 1];
-      // 以最后一条为准（链接、回复目标），正文是这几条按时间拼起来；上下文只取第一条之前的，免得重复
-      const merged: SlackMessage =
-        p.msgs.length === 1
-          ? last
-          : { ...last, text: p.msgs.map((x) => x.text).join("\n") };
-      // 别的会话里亲自给对方发过私信、在等回复：回到那个会话里接着做
-      // 等待挂在任务自己的来源线程上时不走这里：它只是让 watchThreads 继续读这个线程，
-      // 续跑按下面「同一会话」处理（旧卡片作废），等待留着，对方接着回还收得到
-      const wait = this.deps.ledger.replyWaitFor(key);
-      const dmWait = wait?.task.objectKey === key ? null : wait;
-      const replies = dmWait
-        ? p.msgs.filter((x) => Number(x.ts) > Number(dmWait.sentTs))
-        : [];
-      // 还没开过会话的（关机前强制落盘时才会走到这）接不上，照常另起
-      if (dmWait?.task.sessionId && replies.length) {
-        const text =
-          replies.length === 1
-            ? replies[0].text
-            : replies.map((x) => x.text).join("\n");
-        this.deps.ledger.clearReplyWait(key);
-        // 线程里的回复：续上之后继续挂在这个线程上，对方接着回（比如先是自动回复、本人后来再回）还回到这个任务，
-        // 不另起新任务。私信顶层的等待仍只用一次，不然这个人以后发的私信都会被吞进这个任务
-        if (/^slack:[A-Z0-9]+:\d+\.\d+$/.test(key))
-          this.deps.ledger.addReplyWait(
-            key,
-            dmWait.task.id,
-            replies[replies.length - 1].ts,
-          );
-        this.deps.enqueue(
-          this.deps.ledger.requeueWithPrompt(
-            dmWait.task.id,
-            replyArrived({ ...replies[replies.length - 1], text }),
-            incomingSummary(
-              replies[replies.length - 1].userName,
-              text,
-              "回复了",
-            ),
-            wokenByOf(replies[replies.length - 1], text),
-          ),
+      try {
+        if (await this.flushOne(key, p, playbooks)) n++;
+        this.savePending();
+      } catch (e) {
+        // 没处理成也不能丢：放回去，隔一个静默期再试
+        console.log(
+          `[agentd] Slack 消息没处理成，稍后再试 ${key}：${e instanceof Error ? e.message : String(e)}`,
         );
-        n++;
-        continue;
-      }
-      // 这个会话里有停下来等对方回话的任务：对方回了就接着那个会话做，不另起
-      const waiting = this.deps.ledger.waitingTaskFor(key);
-      if (waiting) {
-        this.replyToLatest(waiting, key, merged);
-        this.deps.enqueue(
-          this.deps.ledger.requeueWithPrompt(
-            waiting.id,
-            replyArrived(merged),
-            incomingSummary(merged.userName, merged.text, "回复了"),
-            wokenByOf(merged, merged.text),
-          ),
-        );
-        n++;
-        continue;
-      }
-      // 同一会话上一轮的任务还接得上：续它的会话，不另起。新任务从头读历史，会把问过的再问一遍、建过的待办再建一条
-      const prev = this.resumable(key);
-      if (prev) {
-        this.replyToLatest(prev, key, merged);
-        supersedeForNewTurn(
-          this.deps.ledger,
-          prev.id,
-          "同一会话来了新消息，按新消息重新看",
-        );
-        this.deps.enqueue(
-          this.deps.ledger.requeueWithPrompt(
-            prev.id,
-            moreMessages(merged, p.msgs.length),
-            incomingSummary(
-              merged.userName,
-              merged.text,
-              p.msgs.length > 1 ? `又发了 ${p.msgs.length} 条` : "又发了",
-            ),
-            wokenByOf(merged, merged.text),
-          ),
-        );
-        n++;
-        continue;
-      }
-      const task = await routeSlack(merged, {
-        playbooks,
-        ledger: this.deps.ledger,
-        defaultCwd: this.deps.defaultCwd,
-        threadContext: (x) => this.context(x, first.ts),
-      });
-      if (task) {
-        this.deps.enqueue(task);
-        n++;
+        this.putBack(key, { ...p, last: this.now() });
       }
     }
+    // 只更新剧本这部分状态，不盖掉连接出错
+    if (this.current.status === "ok" || this.playbookAlert) this.markOk();
     return n;
+  }
+
+  /** 把一个会话攒下的消息变成任务；返回有没有任务要跑 */
+  private async flushOne(
+    key: string,
+    p: Pending,
+    playbooks: Playbook[],
+  ): Promise<boolean> {
+    const first = p.msgs[0];
+    const last = p.msgs[p.msgs.length - 1];
+    // 以最后一条为准（链接、回复目标），正文是这几条按时间拼起来；上下文只取第一条之前的，免得重复
+    const merged: SlackMessage =
+      p.msgs.length === 1
+        ? last
+        : { ...last, text: p.msgs.map((x) => x.text).join("\n") };
+    // 别的会话里亲自给对方发过私信、在等回复：回到那个会话里接着做
+    // 等待挂在任务自己的来源线程上时不走这里：它只是让 watchThreads 继续读这个线程，
+    // 续跑按下面「同一会话」处理（旧卡片作废），等待留着，对方接着回还收得到
+    const wait = this.deps.ledger.replyWaitFor(key);
+    const dmWait = wait?.task.objectKey === key ? null : wait;
+    const replies = dmWait
+      ? p.msgs.filter((x) => Number(x.ts) > Number(dmWait.sentTs))
+      : [];
+    // 还没开过会话的（关机前强制落盘时才会走到这）接不上，照常另起
+    if (dmWait?.task.sessionId && replies.length) {
+      const text =
+        replies.length === 1
+          ? replies[0].text
+          : replies.map((x) => x.text).join("\n");
+      this.deps.ledger.clearReplyWait(key);
+      // 线程里的回复：续上之后继续挂在这个线程上，对方接着回（比如先是自动回复、本人后来再回）还回到这个任务，
+      // 不另起新任务。私信顶层的等待仍只用一次，不然这个人以后发的私信都会被吞进这个任务
+      if (/^slack:[A-Z0-9]+:\d+\.\d+$/.test(key))
+        this.deps.ledger.addReplyWait(
+          key,
+          dmWait.task.id,
+          replies[replies.length - 1].ts,
+        );
+      this.deps.enqueue(
+        this.deps.ledger.requeueWithPrompt(
+          dmWait.task.id,
+          replyArrived({ ...replies[replies.length - 1], text }),
+          incomingSummary(
+            replies[replies.length - 1].userName,
+            text,
+            "回复了",
+          ),
+          wokenByOf(replies[replies.length - 1], text),
+        ),
+      );
+      return true;
+    }
+    // 这个会话里有停下来等对方回话的任务：对方回了就接着那个会话做，不另起
+    const waiting = this.deps.ledger.waitingTaskFor(key);
+    if (waiting) {
+      this.replyToLatest(waiting, key, merged);
+      this.deps.enqueue(
+        this.deps.ledger.requeueWithPrompt(
+          waiting.id,
+          replyArrived(merged),
+          incomingSummary(merged.userName, merged.text, "回复了"),
+          wokenByOf(merged, merged.text),
+        ),
+      );
+      return true;
+    }
+    // 同一会话上一轮的任务还接得上：续它的会话，不另起。新任务从头读历史，会把问过的再问一遍、建过的待办再建一条
+    const prev = this.resumable(key);
+    if (prev) {
+      this.replyToLatest(prev, key, merged);
+      supersedeForNewTurn(
+        this.deps.ledger,
+        prev.id,
+        "同一会话来了新消息，按新消息重新看",
+      );
+      this.deps.enqueue(
+        this.deps.ledger.requeueWithPrompt(
+          prev.id,
+          moreMessages(merged, p.msgs.length),
+          incomingSummary(
+            merged.userName,
+            merged.text,
+            p.msgs.length > 1 ? `又发了 ${p.msgs.length} 条` : "又发了",
+          ),
+          wokenByOf(merged, merged.text),
+        ),
+      );
+      return true;
+    }
+    // 剧本读不到（文件没了、写错了）：留着，恢复后再处理。剧本都好、只是没配这类消息的才算不用管
+    if (
+      !findSlackPlaybook(playbooks, merged) &&
+      (this.playbookErrors.length || !playbooks.length)
+    ) {
+      this.putBack(key, { ...p, held: true });
+      return false;
+    }
+    // 留了一阵才处理的：这期间我自己回过就不用管了；没回过就把后来的对话也给它看，免得答重
+    if (p.held && (await this.repliedSince(merged))) return false;
+    const task = await routeSlack(merged, {
+      playbooks,
+      ledger: this.deps.ledger,
+      defaultCwd: this.deps.defaultCwd,
+      threadContext: (x) =>
+        p.held
+          ? this.context(x, "Infinity", new Set(p.msgs.map((y) => y.ts)))
+          : this.context(x, first.ts),
+    });
+    if (!task) return false;
+    this.deps.enqueue(task);
+    return true;
+  }
+
+  /** 这条消息之后我在同一处说过话没有；查不到按没说过算 */
+  private async repliedSince(m: SlackMessage): Promise<boolean> {
+    const { client, me } = this.conn!;
+    const list = await (
+      m.isDm && !m.threadTs
+        ? client.history(m.channel, 30)
+        : client.replies(m.channel, m.threadTs ?? m.ts, 100)
+    ).catch(() => []);
+    return list.some((r) => r.userId === me && tsAfter(r.ts, m.ts));
   }
 
   /**
@@ -648,17 +740,22 @@ export class SlackPoller {
   private async context(
     m: SlackMessage,
     before: string = m.ts,
+    skip: Set<string> = new Set(),
   ): Promise<string> {
     if (!this.conn) return "";
     const { client, me } = this.conn;
     const who = (id: string) => (id === me ? "我" : `<@${id}>`);
     if (m.threadTs)
       return (await client.replies(m.channel, m.threadTs, 20))
-        .filter((r) => Number(r.ts) < Number(before) || r.ts === m.threadTs)
+        .filter(
+          (r) =>
+            !skip.has(r.ts) &&
+            (Number(r.ts) < Number(before) || r.ts === m.threadTs),
+        )
         .map((r) => `${who(r.userId)}: ${r.text}`)
         .join("\n");
     const recent = (await client.history(m.channel, 30))
-      .filter((r) => Number(r.ts) < Number(before))
+      .filter((r) => !skip.has(r.ts) && Number(r.ts) < Number(before))
       .slice(0, 12)
       .reverse();
     return recent.map((r) => `${who(r.userId)}: ${r.text}`).join("\n");

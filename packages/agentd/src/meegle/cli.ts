@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { MeegleItem } from "@personal-agent/protocol";
+import type { MeegleDoc, MeegleItem } from "@personal-agent/protocol";
 
 export type MeegleExec = (args: string[]) => Promise<unknown>;
 
@@ -133,6 +133,8 @@ export interface MeegleOptions {
   frontendNode: string;
   /** 缺陷「关联需求」的自定义字段 key：有的空间提缺陷时填的是它，系统自带的 _field_linked_story 大多是空的，只做兜底 */
   storyField?: string | null;
+  /** 需求「技术文档链接」的自定义字段 key（自由文本，各端共用）；不配就不读 */
+  techDocField?: string | null;
 }
 
 type Row = {
@@ -140,6 +142,7 @@ type Row = {
 };
 type Node = {
   basic: { node_key: string; name: string; status?: string };
+  assignees?: { owners?: { user_key: string }[] | null } | null;
   schedule?: {
     estimate_start_time?: number | null;
     estimate_finish_time?: number | null;
@@ -208,6 +211,34 @@ export function scheduleOf(
 const spanText = (s: { start: number; end: number | null }) =>
   `${md(s.start)} ~ ${s.end ? md(s.end) : "?"}`;
 
+/** 技术文档字段是自由文本：一行一个链接，前面可能写着是哪端的（「服务端技术方案：https://…」），说明也可能单独占上一行 */
+export function parseTechDocs(text: string): MeegleDoc[] {
+  const out: MeegleDoc[] = [];
+  let heading: string | null = null;
+  for (const line of text.split("\n")) {
+    let at = 0;
+    let found = false;
+    for (const m of line.matchAll(/https?:\/\/[^\s<>"'，。；、（）()[\]]+/g)) {
+      const own = line
+        .slice(at, m.index)
+        .replace(/^[\s,，;；、)\]）]+|[\s:：([（]+$/g, "");
+      at = m.index + m[0].length;
+      found = true;
+      if (!out.some((d) => d.url === m[0]))
+        out.push({ label: own || heading, url: m[0] });
+    }
+    if (found) heading = null;
+    else if (line.trim()) heading = line.trim().replace(/[\s:：]+$/, "");
+  }
+  return out;
+}
+const SERVER_DOC_RE = /服务端|后端|server|backend/i;
+const OTHER_DOC_RE = /前端|客户端|移动端|\b(h5|ios|android|app|fe|frontend)\b/i;
+/** 各端的开发节点 */
+const DEV_NODE_RE = /(development|开发)$/i;
+/** 操作记录最多翻这么多页 */
+const MAX_RECORD_PAGES = 10;
+
 /** 不在当前 + 下一迭代的需求，前端排期结束日在这么多天内才算进「未提测」 */
 const UNTESTED_AHEAD_DAYS = 28;
 
@@ -218,10 +249,98 @@ const NODE_STATUS: Record<string, string> = {
 };
 
 export class MeegleClient {
+  /** 技术文档链接是谁填的（user_key），按「需求号 链接」记，免得每轮都翻操作记录 */
+  private docAuthors = new Map<string, string | null>();
+
   constructor(
     private exec: MeegleExec,
     private o: MeegleOptions,
   ) {}
+
+  /** 最近一次把这个链接填进技术文档字段的人；操作记录里没有为 null */
+  private async docAuthor(id: string, url: string): Promise<string | null> {
+    const key = `${id} ${url}`;
+    const known = this.docAuthors.get(key);
+    if (known !== undefined) return known;
+    let latest: { at: number; by: string } | null = null;
+    let from: string | null = null;
+    for (let page = 0; page < MAX_RECORD_PAGES; page++) {
+      const d = (await this.exec([
+        "workitem",
+        "list-op-records",
+        "--project-key",
+        this.o.projectKey,
+        "--work-item-id",
+        id,
+        "--op-record-module",
+        "field_mod",
+        "--operation-type",
+        "modify",
+        ...(from ? ["--start-from", from] : []),
+      ])) as {
+        has_more?: boolean;
+        start_from?: string | null;
+        op_records?:
+          | {
+              operation_time: number;
+              operator: string;
+              record_contents?:
+                | { object?: { object_value?: string } | null; old?: unknown; new?: unknown }[]
+                | null;
+            }[]
+          | null;
+      };
+      for (const r of d.op_records ?? []) {
+        // 改别的行时整段都会记成新值：旧值里已经有这个链接的不算他填的
+        const put = r.record_contents?.some(
+          (c) =>
+            c.object?.object_value === this.o.techDocField &&
+            JSON.stringify(c.new ?? "").includes(url) &&
+            !JSON.stringify(c.old ?? "").includes(url),
+        );
+        if (put && (!latest || r.operation_time > latest.at))
+          latest = { at: r.operation_time, by: r.operator };
+      }
+      if (!d.has_more || !d.start_from) break;
+      from = d.start_from;
+    }
+    const by = latest?.by ?? null;
+    this.docAuthors.set(key, by);
+    return by;
+  }
+
+  /**
+   * 技术文档字段里属于服务端的链接。字段各端共用：写明是哪端的按写的算；
+   * 没写的看是谁填的，别的端的开发负责人（H5、你自己）填的不算。查不到是谁填的宁可列出来。
+   */
+  private async serverDocs(
+    id: string,
+    text: string,
+    nodes: Node[],
+  ): Promise<MeegleDoc[]> {
+    const owners = (match: (name: string) => boolean) =>
+      new Set(
+        nodes
+          .filter((n) => match(n.basic.name))
+          .flatMap((n) => (n.assignees?.owners ?? []).map((o) => o.user_key)),
+      );
+    const server = owners((n) => n === this.o.serverNode);
+    const others = owners(
+      (n) =>
+        n !== this.o.serverNode &&
+        (n === this.o.frontendNode || DEV_NODE_RE.test(n)),
+    );
+    const out: MeegleDoc[] = [];
+    for (const doc of parseTechDocs(text)) {
+      if (!SERVER_DOC_RE.test(doc.label ?? "")) {
+        if (OTHER_DOC_RE.test(doc.label ?? "")) continue;
+        const by = await this.docAuthor(id, doc.url).catch(() => null);
+        if (by && others.has(by) && !server.has(by)) continue;
+      }
+      out.push(doc);
+    }
+    return out;
+  }
 
   /** 跑 MQL 并翻完所有页（单页最多 50 条） */
   private async mql(q: string): Promise<Row[]> {
@@ -337,12 +456,14 @@ export class MeegleClient {
   async scheduleGaps(now: Date): Promise<MeegleItem[]> {
     const sprints = await this.currentSprints(now);
     const stories = await this.mql(
-      `SELECT \`work_item_id\`, \`name\`, \`work_item_status\`, \`planning_sprint\` FROM \`${this.o.projectKey}\`.\`story\` ` +
+      `SELECT \`work_item_id\`, \`name\`, \`work_item_status\`, ${this.o.techDocField ? `\`${this.o.techDocField}\`, ` : ""}\`planning_sprint\` FROM \`${this.o.projectKey}\`.\`story\` ` +
         "WHERE array_contains(all_participate_persons(), current_login_user()) AND `work_item_status` NOT IN ('Closed', 'Terminated')",
     );
     const today = localDay(now.getTime());
     const horizon = localDay(now.getTime() + UNTESTED_AHEAD_DAYS * 86_400_000);
     const out: MeegleItem[] = [];
+    /** 填了技术文档的需求，挑出还没开始的再细看 */
+    const docs = new Map<string, { text: string; nodes: Node[] }>();
     // 逐条拉节点；并发 4 个，避免一次起太多进程
     for (let i = 0; i < stories.length; i += 4) {
       const batch = await Promise.all(
@@ -362,6 +483,11 @@ export class MeegleClient {
       for (const { r, id, nodes } of batch) {
         const fe = nodes.find((n) => n.basic.name === this.o.frontendNode);
         if (!fe) continue;
+        const doc = this.o.techDocField
+          ? cell(r, this.o.techDocField)
+          : null;
+        if (typeof doc === "string" && doc.trim())
+          docs.set(id, { text: doc, nodes });
         const sprintVal = cell(r, "planning_sprint");
         const inSprint = (
           Array.isArray(sprintVal) ? sprintVal : [sprintVal]
@@ -416,6 +542,16 @@ export class MeegleClient {
           });
         else if (untested) out.push(untested);
       }
+    }
+    // 操作记录接口限流（每秒 5 次），一条一条来
+    for (const i of out) {
+      const doc = docs.get(i.id);
+      const notStarted =
+        i.kind === "unscheduled" ||
+        (i.kind === "untested" && !!i.start && i.start > today);
+      if (!doc || !notStarted) continue;
+      const found = await this.serverDocs(i.id, doc.text, doc.nodes);
+      if (found.length) i.techDocs = found;
     }
     return out.sort((a, b) => (a.due ?? "9999").localeCompare(b.due ?? "9999"));
   }

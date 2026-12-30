@@ -7,6 +7,8 @@ import { signal } from "nsh";
 export const draftPaths = signal<ReadonlySet<string>>(new Set());
 /** 草稿里已经敲的字：只在打开输入框时读一次，不需要响应式 */
 const draftText = new Map<string, string>();
+/** 草稿里选的模型；没选过的不记，按默认模型跑 */
+const draftModel = new Map<string, string>();
 
 export const openDraft = (path: string) => {
   if (!draftPaths().has(path)) draftPaths.update((s) => new Set(s).add(path));
@@ -14,6 +16,7 @@ export const openDraft = (path: string) => {
 
 export const closeDraft = (path: string) => {
   draftText.delete(path);
+  draftModel.delete(path);
   if (!draftPaths().has(path)) return;
   const next = new Set(draftPaths());
   next.delete(path);
@@ -24,4 +27,9 @@ export const draftTextOf = (path: string) => draftText.get(path) ?? "";
 export const saveDraftText = (path: string, text: string) => {
   if (text) draftText.set(path, text);
   else draftText.delete(path);
+};
+
+export const draftModelOf = (path: string) => draftModel.get(path) ?? null;
+export const saveDraftModel = (path: string, model: string) => {
+  draftModel.set(path, model);
 };

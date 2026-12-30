@@ -108,6 +108,14 @@ test('transcript pages', async () => {
   expect(page.entries[0].message).toEqual({ i: 200 })
 })
 
+test('正文里带 U+2028 / U+2029 的日志不会被切断', async () => {
+  ledger.appendTranscript(t.id, { text: 'x\u2028y\u2029z' })
+  ledger.appendTranscript(t.id, { text: '下一条' })
+  const page = await ledger.readTranscript(t.id, { offset: 0, limit: 10 })
+  expect(page.total).toBe(2)
+  expect(page.entries.map((e) => e.message)).toEqual([{ text: 'x\u2028y\u2029z' }, { text: '下一条' }])
+})
+
 test('transcript of unknown task is empty', async () => {
   expect(await ledger.readTranscript('nope', { offset: 0, limit: 10 })).toEqual({ entries: [], total: 0 })
 })

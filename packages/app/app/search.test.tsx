@@ -1,5 +1,14 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open, test, type App } from "nsh/test";
 import { matches } from "./views/GlobalSearch";
+
+/** 截图只有真平台（--target macos）才有 */
+async function shot(app: App, path: string): Promise<void> {
+  try {
+    await app.screenshot(path);
+  } catch (e) {
+    if (!String((e as Error).message).includes("real platform")) throw e;
+  }
+}
 
 const B = "http://127.0.0.1:47615/api";
 
@@ -117,4 +126,35 @@ test("sidebar search button opens it, escape closes it", async () => {
   await app.waitFor("id:global-search-command");
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows("id:global-search-command"));
+});
+
+test("最近搜索：任务历史里搜过的，清空后列出来，⌘K 里也有，点了直接搜", async () => {
+  const app = await open("../AppHarness.tsx", {
+    network: routes((q) =>
+      !q || JSON.stringify(oldTask).includes(q) ? [oldTask] : [],
+    ),
+    width: 1200,
+    height: 800,
+  });
+  await app.press("id:nav-history");
+  await app.waitFor("id:history-search");
+  expect(app.shows("id:history-recent")).toBe(false);
+  await app.type("id:history-search", "报表");
+  await app.waitFor("id:history-task-old1");
+  await app.press("id:history-task-old1");
+  await app.waitFor("id:task-title");
+  await app.press("id:task-back");
+  await app.waitFor("id:history-recent-报表");
+  await shot(app, "../../.superpowers/shot-history-recent.png");
+  await app.press("id:history-recent-报表");
+  await app.waitFor("id:history-task-old1");
+  expect(app.shows("id:history-recent")).toBe(false);
+
+  await app.keyboard.press("mod+k");
+  await app.waitFor("text:最近搜索");
+  await shot(app, "../../.superpowers/shot-search-recent.png");
+  await app.press("text:报表");
+  await app.waitFor("text:会话");
+  expect(app.shows("id:global-search-command")).toBe(true);
+  expect(app.shows("text:最近搜索")).toBe(false);
 });

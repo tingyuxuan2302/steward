@@ -1,5 +1,5 @@
 import { query } from "@anthropic-ai/claude-agent-sdk";
-import { dmWaitKeys, sentDm } from "../slack/dm-wait.js";
+import { dmWaitKeys, sentMessage } from "../slack/dm-wait.js";
 import type { HookCallback } from "@anthropic-ai/claude-agent-sdk";
 import { randomUUID } from "node:crypto";
 import type { Task } from "@personal-agent/protocol";
@@ -334,9 +334,11 @@ export function toolHooks(
   /** 亲自发了私信：挂上等回复，对方回了接着这个会话；这一轮结束时任务记为「等待回复」 */
   const noteSentDm = (taskId: string, tool: string, input: unknown, output: unknown) => {
     try {
-      const dm = sentDm(tool, input, output);
+      const dm = sentMessage(tool, input, output);
       if (!dm) return;
+      // 频道里发的也要记成代发，不然会被当成你亲手写的
       ledger.markOwnPost(dm.channel, dm.ts);
+      if (!dm.channel.startsWith("D")) return;
       for (const key of dmWaitKeys(dm)) ledger.addReplyWait(key, taskId, dm.ts);
       if (!ledger.getTask(taskId)?.waitingFor)
         ledger.updateTask(taskId, { waitingFor: "Slack 私信的回复" });

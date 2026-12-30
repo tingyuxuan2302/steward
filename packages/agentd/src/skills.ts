@@ -1,6 +1,7 @@
 import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
+import { query } from "@anthropic-ai/claude-agent-sdk";
 import { parse } from "yaml";
 import type { SkillEntry } from "@personal-agent/protocol";
 
@@ -8,11 +9,17 @@ import type { SkillEntry } from "@personal-agent/protocol";
  * 列出 claude 在某个目录里能用 `/名字` 调起的 skill 和自定义命令：
  * 用户级 ~/.claude/{skills,commands}、项目级 <cwd>/.claude/{skills,commands}、
  * settings.json 里启用着的插件（名字带「插件名:」前缀）。同名时项目级盖过用户级。
+ * claude 自带的命令磁盘上没有，由 builtin 问 claude 要；问不到就只列磁盘上的。
  */
 export async function listSkills(
   cwd: string | null,
   home = homedir(),
+  builtin: () => Promise<SkillEntry[]> = async () => [],
 ): Promise<SkillEntry[]> {
+  const fromClaude = builtin().catch((e: unknown) => {
+    console.error("claude 自带命令没拉到：", e);
+    return [] as SkillEntry[];
+  });
   const claude = join(home, ".claude");
   const out = new Map<string, SkillEntry>();
   const add = (list: SkillEntry[]) => {
@@ -28,7 +35,64 @@ export async function listSkills(
     add(await fromSkillsDir(join(cwd, ".claude", "skills"), "project"));
     add(await fromCommandsDir(join(cwd, ".claude", "commands"), "project"));
   }
+  // 同名的以磁盘上的为准：那边分得清是用户级、插件还是项目级
+  for (const s of await fromClaude) if (!out.has(s.name)) out.set(s.name, s);
   return [...out.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/**
+ * 不列进清单的自带命令：
+ * - clear：会换掉会话，任务还挂在旧会话上，下次续跑又回到旧的；要清空就新开任务
+ * - model：会顺带改掉你全局的默认模型，输入框下面有选模型的
+ * - 其余是 claude 内部用的，或者已经改名、下线的
+ */
+const HIDDEN = new Set([
+  "clear",
+  "model",
+  "workflow-launch-exec",
+  "agents",
+  "extra-usage",
+]);
+
+/** 问 claude 要它自带的命令和账号同步的 skill：只握手、不发 prompt，不花 token（约 0.3 秒） */
+export async function claudeCommands(
+  claudePath: string,
+): Promise<SkillEntry[]> {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 10_000);
+  const q = query({
+    // 一直不给 prompt，拿到清单就关
+    prompt: (async function* () {
+      await new Promise<void>((r) =>
+        abort.signal.addEventListener("abort", () => r()),
+      );
+    })(),
+    options: {
+      pathToClaudeCodeExecutable: claudePath,
+      cwd: homedir(),
+      settingSources: ["user"],
+      strictMcpConfig: true,
+      persistSession: false,
+      settings: { disableAllHooks: true },
+      abortController: abort,
+    },
+  });
+  try {
+    return (await q.supportedCommands())
+      .filter((c) => {
+        const x = c as { builtin?: boolean; source?: string };
+        return (
+          (x.builtin || x.source === "synced") &&
+          !HIDDEN.has(c.name) &&
+          !c.name.startsWith("_")
+        );
+      })
+      .map((c) => entry(c.name, c.description, "claude"));
+  } finally {
+    clearTimeout(timer);
+    q.close();
+    abort.abort();
+  }
 }
 
 type Source = SkillEntry["source"];

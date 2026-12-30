@@ -289,7 +289,8 @@ test('a task with a workspace tells the agent where it is and what not to do', a
   await runTask(t, deps(scriptedQuery([{ type: 'result', subtype: 'success', result: 'ok' }], seen)), new AbortController())
   expect(seen.options!.cwd).toBe(ws.path)
   expect(seen.options!.appendSystemPrompt).toBe(`${UNATTENDED_RULES}\n\n${workspaceRules(ws)}`)
-  expect(workspaceRules(ws)).toContain('不要新开 worktree、不要切换分支')
+  expect(workspaceRules(ws)).toContain('不要切换分支、不要动别的 worktree 和主仓')
+  expect(workspaceRules(ws)).toContain('可以用 git worktree add 新开')
   expect(() => ledger.createTask({ source: 'adhoc', prompt: 'x', cwd: '/elsewhere', workspace: ws })).toThrow('不一致')
 })
 
@@ -311,5 +312,6 @@ test('发到频道的消息不挂等回复', async () => {
   ledger.updateTask(task.id, { sessionId: 's-1' })
   const { postToolUse } = toolHooks(task, { ledger, config, currentBranch: async () => 'feat/x' })
   await postToolUse('mcp__plugin_slack_slack__slack_send_message', { channel_id: 'C1', message: 'x' }, [{ type: 'text', text: JSON.stringify({ message_context: { message_ts: '1.1', channel_id: 'C1' } }) }], { toolUseId: 'tu-2' })
+  expect(ledger.isOwnPost('C1', '1.1')).toBe(true)
   expect(ledger.getTask(task.id)?.waitingFor).toBeNull()
 })

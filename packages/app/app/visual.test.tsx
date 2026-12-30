@@ -95,7 +95,7 @@ test('today light', async () => {
   const app = await open('../AppHarness.tsx', {
     network: {
       ...network,
-      [`GET ${B}/activity*`]: { body: [{ id: 9, at: now, kind: 'blocked', taskId: 't2', source: 'adhoc', text: 'Bash: git push origin master（已拦截：禁止推送到受保护分支 master）', link: null }, { id: 8, at: now, kind: 'task_done', taskId: 't1', source: 'slack', text: '完成', link: null }] },
+      [`GET ${B}/activity*`]: { body: [{ id: 9, at: now, kind: 'action_failed', taskId: 't2', source: 'adhoc', text: 'Bash: git push origin feat/x（结果未知：agentd 中断）', link: null }, { id: 8, at: now, kind: 'task_done', taskId: 't1', source: 'slack', text: '完成', link: null }] },
       [`GET ${B}/tasks?status*`]: { body: [{ id: 't3', source: 'slack', objectKey: null, prompt: '回复 @产品：导出字段从哪来', status: 'running', summary: null, error: null, sessionId: null, resumePrompt: null, trigger: null, cwd: '/', costUsd: null, createdAt: now, startedAt: null, finishedAt: null }] },      [`GET ${B}/calendar`]: { body: calendarFixture() },
       [`GET ${B}/tasks?unreviewed=1`]: { body: [{ id: 't9', source: 'adhoc', objectKey: null, prompt: '目前客户端渲染组件，有没有比较流行的 UI 设计和交互，给我找一些', status: 'done', summary: '整理了 A2UI、AG-UI、assistant-ui 等几种方案', error: null, sessionId: null, resumePrompt: null, trigger: null, cwd: '/', costUsd: null, createdAt: now, startedAt: null, finishedAt: now, reviewedAt: null }] },
       [`GET ${B}/todos*`]: {
@@ -116,12 +116,76 @@ test('today light', async () => {
   await shot(app, '../../.superpowers/shot-today-check-light.png')
 })
 
+test('today same worktree dark', async () => {
+  const now = new Date().toISOString()
+  const workspace = { path: '/w/shop-wt/feat-mig-company', repoPath: '/w/shop', repo: 'shop', branch: 'feat/mig-company', exists: true }
+  const base = { source: 'adhoc', objectKey: null, error: null, sessionId: null, resumePrompt: null, trigger: null, cwd: workspace.path, workspace, costUsd: null, createdAt: now }
+  const a = { ...base, id: 'wa', prompt: '迁移企业库、通行密钥', status: 'waiting_you', summary: '待你跟进', startedAt: now, finishedAt: now }
+  const b = { ...base, id: 'wb', prompt: '企业库的列表是不是可以改一下渲染方式', status: 'running', summary: null, startedAt: new Date(Date.now() - 3 * 60_000).toISOString(), finishedAt: null }
+  const todo = { source: 'adhoc', from: null, detail: null, link: null, due: null, replyTarget: null, work: null, status: 'open', createdAt: now, doneAt: null }
+  const app = await open('../AppHarness.tsx', {
+    network: {
+      ...network,
+      [`GET ${B}/tasks?status*`]: { body: [a, b] },
+      [`GET ${B}/tasks?sidebar=1`]: { body: [a, b] },
+      [`GET ${B}/todos*`]: { body: [{ ...todo, id: 'mr', taskId: 'wa', title: 'review 并合入 MR !1915（企业库、通行密钥迁移）' }, { ...todo, id: 'x', taskId: null, title: '找后端配回市场' }] },
+    },
+    width: 1200,
+    height: 900,
+    colorScheme: 'dark',
+  })
+  await app.waitFor('id:today-doing')
+  await shot(app, '../../.superpowers/shot-today-worktree-dark.png')
+  await app.press('id:thing-todo:mr')
+  await app.waitFor('id:running-chat-wb')
+  await shot(app, '../../.superpowers/shot-today-worktree-open-dark.png')
+})
+
+test('today waiting background dark', async () => {
+  const now = new Date().toISOString()
+  const workspace = { path: '/w/shop-wt/feat-archive', repoPath: '/w/shop', repo: 'shop', branch: 'feat/archive', exists: true }
+  const base = { source: 'adhoc', objectKey: null, summary: null, error: null, sessionId: null, resumePrompt: null, trigger: null, cwd: workspace.path, workspace, costUsd: null, createdAt: now, startedAt: now, finishedAt: null, status: 'running' }
+  const other = { ...base, id: 'wc', prompt: '改列表页', cwd: '/w/shop-wt/feat-list', workspace: { ...workspace, path: '/w/shop-wt/feat-list', branch: 'feat/list' } }
+  const list = [{ ...base, id: 'wa', prompt: '发 sit', waitingBackground: '后台盯 MR 合入与部署' }, { ...base, id: 'wb', prompt: '盯灰度', waitingBackground: '盯灰度部署' }, other]
+  const app = await open('../AppHarness.tsx', {
+    network: { ...network, [`GET ${B}/tasks?status*`]: { body: list }, [`GET ${B}/tasks?sidebar=1`]: { body: list } },
+    width: 1200,
+    height: 900,
+    colorScheme: 'dark',
+  })
+  await app.waitFor('id:thing-busy-running:wa-waiting')
+  await app.press('id:thing-running:wa')
+  await app.waitFor('id:running-chat-busy-wa-waiting')
+  await shot(app, '../../.superpowers/shot-today-waiting-dark.png')
+})
+
+test('today asking dark', async () => {
+  const now = new Date().toISOString()
+  const workspace = { path: '/w/shop-wt/feat-archive', repoPath: '/w/shop', repo: 'shop', branch: 'feat/archive', exists: true }
+  const base = { source: 'adhoc', objectKey: null, summary: null, error: null, sessionId: null, resumePrompt: null, trigger: null, cwd: workspace.path, workspace, costUsd: null, createdAt: now, startedAt: now, finishedAt: null, status: 'running' }
+  const other = { ...base, id: 'wc', prompt: '改列表页', cwd: '/w/shop-wt/feat-list', workspace: { ...workspace, path: '/w/shop-wt/feat-list', branch: 'feat/list' } }
+  const list = [{ ...base, id: 'wa', prompt: '建配置项', terminalDialog: { from: null, text: 'Do you want to proceed?', at: now } }, { ...base, id: 'wb', prompt: '跑测试' }, other]
+  const app = await open('../AppHarness.tsx', {
+    network: { ...network, [`GET ${B}/tasks?status*`]: { body: list }, [`GET ${B}/tasks?sidebar=1`]: { body: list } },
+    width: 1200,
+    height: 900,
+    colorScheme: 'dark',
+  })
+  await app.waitFor('id:thing-busy-running:wa-asking')
+  await app.press('id:thing-running:wa')
+  await app.waitFor('id:running-chat-busy-wa-asking')
+  await shot(app, '../../.superpowers/shot-today-asking-dark.png')
+})
+
 test('meegle light', async () => {
   const story = { id: '24100008', name: '新后台优化-订单需求' }
   const bug = (id: string, title: string, tag: string, o: Record<string, unknown> = {}) => ({ id, kind: 'bug', title, url: `https://meegle.example/issue/${id}`, tag, due: null, detail: null, story, system: 'new', systemPinned: false, ...o })
   const items = [
     { id: '24000222', kind: 'untested', title: '会员画像管理后台', url: 'https://meegle.example/story/24000222', tag: 'In Development', due: '2020-12-07', detail: '前端排期 12-07 ~ 12-07 · 节点进行中', work: null },
-    { id: '24000333', kind: 'unscheduled', title: '门店预约', url: 'https://meegle.example/story/24000333', tag: '设计中', due: null, detail: '服务端排期 12-10 ~ 12-12', work: null },
+    { id: '24000333', kind: 'unscheduled', title: '门店预约', url: 'https://meegle.example/story/24000333', tag: '设计中', due: null, detail: '服务端排期 12-10 ~ 12-12', techDocs: [{ label: null, url: 'https://docs.example/1' }], work: null },
+    { id: '24000444', kind: 'untested', title: '会员税务信息补充', url: 'https://meegle.example/story/24000444', tag: 'In Technical Solution', due: '2999-01-13', start: '2999-01-11', detail: '前端排期 01-11 ~ 01-13 · 节点未开始', techDocs: [{ label: '服务端技术方案', url: 'https://docs.example/2' }], work: { taskId: 'x', status: 'done' } },
+    { id: '24000555', kind: 'untested', title: '开户审核', url: 'https://meegle.example/story/24000555', tag: 'In Development', due: '2999-01-18', start: '2999-01-14', detail: '前端排期 01-14 ~ 01-18 · 节点未开始', work: null },
+    { id: '24000666', kind: 'untested', title: '客户权限管理支持生效权限，标题比较长的时候要能省略而不是把右边挤掉，标题比较长的时候要能省略', url: 'https://meegle.example/story/24000666', tag: 'In Development', due: '2999-01-20', start: '2999-01-18', detail: '前端排期 01-18 ~ 01-20 · 节点未开始', techDocs: [{ label: '服务端技术方案', url: 'https://docs.example/3' }, { label: '后端接口文档', url: 'https://docs.example/4' }], work: null },
     bug('24100002', '【新后台订单撤销】新建弹窗不回撤 + 允许当日订单调整时，「市场」标必填但留空仍可提交', 'P1'),
     bug('24100003', '【新后台商品资料】基础信息编辑页数值字段输入负数被自动改为 0，无提示', 'P2'),
     bug('24100028', '【新后台订单检查】订单对账概览不返回「执行中」的任务', 'P2', { systemPinned: true }),
@@ -131,7 +195,12 @@ test('meegle light', async () => {
   const app = await open('../AppHarness.tsx', { network: { ...network, [`GET ${B}/meegle`]: { body: items } }, width: 1200, height: 900 })
   await app.press('id:nav-meegle')
   await app.waitFor('id:meegle-bugs')
+  await app.waitFor('text:2 项已有技术文档')
   await shot(app, '../../.superpowers/shot-meegle-light.png')
+  await app.press('id:meegle-later-untested')
+  await app.waitFor('text:后端接口文档')
+  await shot(app, '../../.superpowers/shot-meegle-docs-light.png')
+  await app.press('id:meegle-later-untested')
   await app.press('id:meegle-bug-group-check-24100008')
   await app.press('id:meegle-fix-open')
   await app.waitFor('id:meegle-fix-run')
@@ -221,14 +290,13 @@ for (const scheme of ['light', 'dark'] as const) {
     await app.waitUntil(() => app.shows('id:task-terminal') && !app.shows('id:terminal-status'))
     await app.waitUntil(() => app.texts().some((t) => t.includes('禁止推送到受保护分支')))
     await shot(app, `../../.superpowers/shot-task-terminal-${scheme}.png`)
-    // 对话页拉出来的终端抽屉
+    // 没有编号选项的框：claude 的画面直接展开在对话里
     await app.press('id:wt-tab-tk2')
-    await app.press('id:chat-dialog-terminal')
-    await app.waitFor('id:terminal-drawer')
+    await app.waitFor('id:chat-screen')
     await app.waitUntil(() => app.texts().some((t) => t.includes('禁止推送到受保护分支')))
-    await shot(app, `../../.superpowers/shot-terminal-drawer-${scheme}.png`)
-    await app.press('id:terminal-drawer-close')
-    await app.waitUntil(() => !app.shows('id:terminal-drawer'))
+    await shot(app, `../../.superpowers/shot-chat-screen-${scheme}.png`)
+    await app.press('id:chat-screen-close')
+    await app.waitUntil(() => !app.shows('id:chat-screen'))
     // 同一 worktree 里开新对话的草稿
     const titleW = () => app.layout('id:wt-tab-title-tk2')?.width ?? 0
     const fromMenu = async () => {
@@ -401,6 +469,64 @@ test('task chat light', async () => {
   await shot(app, '../../.superpowers/shot-task-chat-light.png')
 })
 
+for (const [scheme, width] of [['light', 1200], ['dark', 1200], ['dark', 860]] as const)
+  test(`task chat bubbles ${scheme} ${width}`, async () => {
+    const now = new Date().toISOString()
+    const task = { id: 'tk8', source: 'adhoc', objectKey: null, prompt: '三张缺陷单推到测试中', status: 'running', summary: null, result: null, error: null, sessionId: 's', resumePrompt: null, trigger: null, cwd: '/Users/me/code/fe', workspace: null, costUsd: null, createdAt: now, startedAt: now, finishedAt: null }
+    const say = (text: string) => ({ type: 'assistant', message: { content: [{ type: 'text', text }] } })
+    const msgs = [
+      { type: 'user', message: { content: '为什么状态没有改？' } },
+      say('先确认产物包含修复。'),
+      { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'a', name: 'Bash', input: { command: 'curl -s -m 20 https://assets.example.com/console/canary/apps/web/index.html | rg -o "commit=[0-9a-f]+" && git log --oneline -5' } }] } },
+      { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'a', content: 'commit=a1b2c3d4' }] } },
+      say('三张缺陷单已推到 In Testing，并各评论了测试环境。之前没改是我漏了：发完就停下汇报，没有接着推状态。\n\n| 缺陷单 | 状态 | 评论里写明还没做的 |\n| --- | --- | --- |\n| [24100031](https://example.com/1) | In Testing | 选了类型后自动带出默认值 |\n| [24100032](https://example.com/2) | In Testing | 无 |\n\n- **测试环境：** canary，commit `a1b2c3d4`\n- **可能被打回：** 现在只做了默认值'),
+      { type: 'user', message: { content: '把需要服务端确认的那个缺陷，加上服务端，评论区说明原因' } },
+      { type: 'user', message: { content: '另外：' + '说明要写清楚是哪个接口、缺哪个字段，'.repeat(6) } },
+      say('好。'),
+    ]
+    const app = await open('../AppHarness.tsx', {
+      network: {
+        ...network,
+        [`GET ${B}/tasks?status=queued,running,waiting_reply,waiting_you`]: { body: [task] },
+        [`GET ${B}/tasks/tk8`]: { body: { task, actions: [], transcriptTotal: msgs.length, terminal: { alive: true } } },
+        [`GET ${B}/tasks/tk8/transcript*`]: { body: { total: msgs.length, entries: msgs.map((message, seq) => ({ seq, at: now, message })) } },
+        [`GET ${B}/terminals?task=tk8`]: { body: [] },
+        [`GET ${B}/activity*`]: { body: [{ id: 908, at: now, kind: 'task_created', taskId: 'tk8', source: 'adhoc', text: task.prompt, link: null }] },
+      },
+      colorScheme: scheme,
+      width,
+      height: 1000,
+    })
+    await app.press('id:nav-history')
+    await app.press('id:history-mode-activity')
+    await app.press('id:activity-908')
+    await app.waitFor('id:chat-bubble-7-0')
+    await app.wait(500)
+    await shot(app, `../../.superpowers/shot-task-chat-bubbles-${scheme}-${width}.png`)
+    const box = (id: string) => app.layout(`id:${id}`)!
+    const list = box('chat-list')
+    const right = (id: string) => box(id).x + box(id).width
+    // Claude 靠左、你靠右，头像在气泡外侧；谁都不撑出列表
+    expect(box('chat-avatar-claude-1-0').x).toBe(list.x)
+    expect(right('chat-avatar-user-0-0')).toBe(list.x + list.width)
+    for (const id of ['chat-bubble-1-0', 'chat-bubble-4-0', 'chat-bubble-7-0']) {
+      expect(box(id).x).toBe(list.x + 36)
+      expect(right(id)).toBeLessThanOrEqual(list.x + list.width - 36)
+    }
+    for (const id of ['chat-bubble-0-0', 'chat-bubble-5-0', 'chat-bubble-6-0']) {
+      expect(Math.abs(right(id) - (list.x + list.width - 36))).toBeLessThanOrEqual(1)
+      expect(box(id).x).toBeGreaterThanOrEqual(list.x + 36)
+    }
+    // 长命令在行内省略，不伸到右边去
+    expect(right('tools-2-0')).toBeLessThanOrEqual(list.x + list.width - 36)
+    // 短的只占自己那么宽
+    expect(box('chat-bubble-7-0').width).toBeLessThan(120)
+    // 连着说的只有第一条带头像
+    expect(app.shows('id:chat-avatar-claude-4-0')).toBe(false)
+    expect(app.shows('id:chat-avatar-user-6-0')).toBe(false)
+    expect(app.shows('id:chat-avatar-claude-working')).toBe(false)
+  })
+
 test('task chat confirm light', async () => {
   const now = new Date().toISOString()
   const pendingConfirm = { tool: 'mcp__plugin_slack_slack__slack_send_message', toolUseId: 'u1', reason: '要用你的身份在 Slack 发消息（不是 reply_slack 回当前会话），确认后才会发出', detail: 'channel_id: U07ABCDEF\nmessage: 你好，门店营业时间这个需求，能发一下服务端的技术文档吗？', edit: { field: 'message', value: 'Hi，小夏\n门店营业时间这个需求，能发一下服务端的技术文档吗？\n\n1. 接口路径\n2. 字段说明', rest: 'channel_id: U07ABCDEF' }, at: now }
@@ -457,6 +583,45 @@ test('task chat terminal dialog light', async () => {
   await app.waitFor('id:chat-dialog')
   await shot(app, '../../.superpowers/shot-task-chat-dialog-light.png')
 })
+
+for (const scheme of ['light', 'dark'] as const)
+  test(`task chat outputs ${scheme}`, async () => {
+    const now = new Date().toISOString()
+    const base = { id: 'tk6', source: 'adhoc', objectKey: null, prompt: '修账户检查的分页', summary: null, result: null, sessionId: 's', trigger: null, cwd: '/Users/me/code/fe', workspace: null, costUsd: null, createdAt: now, startedAt: now, finishedAt: now }
+    const use = (id: string, name: string, input: unknown) => ({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name, input }] } })
+    const result = (id: string, content: string, o: object = {}, is_error = false) => ({ type: 'user', ...o, message: { content: [{ type: 'tool_result', tool_use_id: id, content, is_error }] } })
+    const msgs = [
+      { type: 'user', message: { content: '分页切到第二页会重置筛选，修一下' } },
+      use('a', 'Bash', { command: 'rg -n "resetFilters" src/pages/account-check && git log --oneline -5' }),
+      result('a', 'src/pages/account-check/index.tsx:42:  resetFilters()\nsrc/pages/account-check/index.tsx:88:  onPageChange={() => resetFilters()}\n1a2b3c4 feat: 账户检查\n2b3c4d5 fix: 列宽\n3c4d5e6 chore: 依赖\n4d5e6f7 feat: 导出'),
+      use('b', 'Edit', { file_path: 'src/pages/account-check/index.tsx' }),
+      result('b', 'updated', { toolUseResult: { filePath: 'src/pages/account-check/index.tsx', structuredPatch: [{ lines: ['   <Pagination', '-    onPageChange={() => resetFilters()}', '+    onPageChange={(page) => setPage(page)}', '   />'] }] } }),
+      use('c', 'Bash', { command: 'npm test -- account-check' }),
+      result('c', 'Exit code 1\nFAIL src/pages/account-check/index.test.tsx\n  expected 2, received 1', {}, true),
+      { type: 'assistant', message: { content: [{ type: 'text', text: '筛选不再被重置；还有一条旧断言要改。' }] } },
+    ]
+    const task = { ...base, status: 'failed', error: '启动 claude 失败：agentd 的安装目录不在了（/Users/me/code/personal-agent/node_modules/node-pty），多半是仓库改名或挪走了：在新位置重新安装 agentd 之后才能起新的会话', resumePrompt: '继续' }
+    const app = await open('../AppHarness.tsx', {
+      network: {
+        ...network,
+        [`GET ${B}/tasks?status=queued,running,waiting_reply,waiting_you`]: { body: [] },
+        [`GET ${B}/tasks/tk6`]: { body: { task, actions: [], transcriptTotal: msgs.length, terminal: { alive: false } } },
+        [`GET ${B}/tasks/tk6/transcript*`]: { body: { total: msgs.length, entries: msgs.map((message, seq) => ({ seq, at: now, message })) } },
+        [`GET ${B}/terminals?task=tk6`]: { body: [] },
+        [`GET ${B}/activity*`]: { body: [{ id: 906, at: now, kind: 'task_created', taskId: 'tk6', source: 'adhoc', text: task.prompt, link: null }] },
+      },
+      width: 1200,
+      height: 1000,
+    })
+    await app.setColorScheme(scheme)
+    await app.press('id:nav-history')
+    await app.press('id:history-mode-activity')
+    await app.press('id:activity-906')
+    await app.waitFor('id:chat-failed')
+    await app.press('id:tools-1-0')
+    await app.waitFor('id:tool-a-output')
+    await shot(app, `../../.superpowers/shot-task-chat-outputs-${scheme}.png`)
+  })
 
 test('task chat MCP form light', async () => {
   const now = new Date().toISOString()
@@ -562,6 +727,46 @@ for (const scheme of ['light', 'dark'] as const) {
     await shot(app, `../../.superpowers/shot-settings-${scheme}.png`)
   })
 }
+
+for (const scheme of ['light', 'dark'] as const)
+  test(`avatar ${scheme}`, async () => {
+    const now = new Date().toISOString()
+    const task = { id: 'tk9', source: 'adhoc', objectKey: null, prompt: '换头像', status: 'done', summary: null, result: null, error: null, sessionId: 's', resumePrompt: null, trigger: null, cwd: '/Users/me/code/fe', workspace: null, costUsd: null, createdAt: now, startedAt: now, finishedAt: now }
+    const msgs = [
+      { type: 'user', message: { content: '头像换好了吗？' } },
+      { type: 'assistant', message: { content: [{ type: 'text', text: '换好了。' }] } },
+    ]
+    // 120×60 的三色竖条：裁成圆之后中间是绿的、不变形
+    const data = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAHgAAAA8CAIAAAAiz+n/AAAAhElEQVR42u3QQQ0AMAgEMISdEnROEzomAx5NqqA1yYq83tGzokSLFi1atGjRokWLFi1atGjRokWLFi1atGjRokWLFi1atGjRokWLFi1atGjRokWLFi1atGjRokWLFi1atGjRokWLFi1atGjRokWLFi1atGjRokWLFi1atGjRokWLvhX9AXEu07tsPEGsAAAAAElFTkSuQmCC'), (c) => c.charCodeAt(0))
+    const app = await open('../AppHarness.tsx', {
+      network: {
+        ...network,
+        [`GET ${B}/tasks/tk9`]: { body: { task, actions: [], transcriptTotal: msgs.length, terminal: { alive: true } } },
+        [`GET ${B}/tasks/tk9/transcript*`]: { body: { total: msgs.length, entries: msgs.map((message, seq) => ({ seq, at: now, message })) } },
+        [`GET ${B}/terminals?task=tk9`]: { body: [] },
+        [`GET ${B}/activity*`]: { body: [{ id: 909, at: now, kind: 'task_created', taskId: 'tk9', source: 'adhoc', text: task.prompt, link: null }] },
+      },
+      colorScheme: scheme,
+      width: 1200,
+      height: 800,
+    })
+    await app.press('id:nav-settings')
+    await app.waitFor('id:settings-avatar')
+    await shot(app, `../../.superpowers/shot-avatar-default-${scheme}.png`)
+    app.onPick(() => [{ name: 'me.png', type: 'image/png', data }])
+    await app.press('id:avatar-upload')
+    await app.waitFor('id:settings-avatar-image')
+    await app.wait(300)
+    // 图能解出来：没有退回默认图标
+    expect(app.shows('id:settings-avatar-image')).toBe(true)
+    await shot(app, `../../.superpowers/shot-avatar-settings-${scheme}.png`)
+    await app.press('id:nav-history')
+    await app.press('id:history-mode-activity')
+    await app.press('id:activity-909')
+    await app.waitFor('id:chat-avatar-user-0-0-image')
+    await app.wait(300)
+    await shot(app, `../../.superpowers/shot-avatar-chat-${scheme}.png`)
+  })
 
 test('login banner light', async () => {
   const st = network[`GET ${B}/state`].body

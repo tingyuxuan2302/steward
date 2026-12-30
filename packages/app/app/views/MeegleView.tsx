@@ -3,12 +3,14 @@ import { Scroll, Text, View, computed, openUrl, signal } from 'nsh'
 import { Button, Input, Tooltip } from 'nsh/base'
 import type { MeegleItem, MeegleSystem, Task } from '../../../protocol/src/index'
 import { getApi } from '../boot'
+import { ActionButton } from './ActionButton'
 import { formatDue, todayKey } from '../format'
 import { go } from '../nav'
 import { createSubmitKey } from '../submitKey'
 import { bugFixActive, meegleItems, mainTaskOf, meegleWork, state, tasks, upsertTasks } from '../store'
 import { Icon } from './Icon'
-import { Spinner, Tick, WhoCell, WorkIcon } from './Rows'
+import { BusyIcon, Tick, WhoCell, WorkIcon } from './Rows'
+import { Spinner } from './Spinner'
 import { AUTO, WorktreePicker, createWorktreeChoice, refreshWorktrees } from './WorktreePicker'
 import { Disclosure, ListCard, Segmented, Toolbar } from './Chrome'
 
@@ -110,6 +112,9 @@ function MeegleDevRow(props: { i: () => MeegleItem; cells: () => JSX.Element }) 
   const busy = signal(false)
   const error = signal<string | null>(null)
   const work = () => meegleWork(props.i())
+  const docs = () => props.i().techDocs ?? []
+  /** 行尾状态图标：计划被忽略、没开工的不画（任务是 done，画出来是绿勾，像需求做完了） */
+  const mark = () => (work()?.shelved ? null : work())
   const st = () => work()?.status
   /** 这个需求开始过了：再点是接着那条主对话做，不另起 */
   const main = () => mainTaskOf(id)
@@ -166,25 +171,42 @@ function MeegleDevRow(props: { i: () => MeegleItem; cells: () => JSX.Element }) 
           <Disclosure open={open()} />
           {props.cells()}
           {/* 状态图标的槽位常驻、只换里面：直接在这一行里插拔 <If>，nsh 会把整行文字协调丢（只剩转圈） */}
-          <View class={work() ? '' : 'hidden'}>
-            <If when={work()}>{(w) => <WorkIcon work={w} testID={`today-meegle-state-${id}`} />}</If>
+          <View class={mark() ? '' : 'hidden'}>
+            <If when={mark()}>{(w) => <WorkIcon work={w} testID={`today-meegle-state-${id}`} />}</If>
           </View>
         </Button>
+        {/* 还没开始、服务端已经贴了技术文档：标出来，点了直接打开。槽位常驻，理由同上面的状态图标 */}
+        <View class={docs().length ? 'mr-2 shrink-0 flex-row items-center gap-1' : 'hidden'}>
+          <Each of={docs()} key={(d) => d.url}>
+            {(d) => (
+              <Button
+                testID={`today-meegle-doc-${id}`}
+                accessibilityLabel="打开技术文档"
+                onPress={() => void openUrl(d().url)}
+                class="flex-row items-center gap-1 rounded-md bg-primary/15 px-2 py-0.5 active:opacity-70"
+              >
+                <Icon name="file-text" size={11} color="primary" />
+                {/* 贴了好几份才用各自的说明区分 */}
+                <Text class="max-w-40 text-xs text-primary line-clamp-1">{(docs().length > 1 && d().label) || '技术文档'}</Text>
+              </Button>
+            )}
+          </Each>
+        </View>
         {/* 漏排期：一键派 AI 估好前端排期写进 Meegle；只看排期任务自己的状态，「开始开发」的任务不挡它。在排时点了看过程；做完列表自动刷新，这条挪到「未提测」 */}
         <If when={props.i().kind === 'unscheduled'}>
           <If when={scheduleError()}>{(e) => <Text testID={`today-meegle-schedule-error-${id}`} class="mr-2 text-xs text-destructive">{e()}</Text>}</If>
-          <Button
+          <ActionButton
             testID={`today-meegle-schedule-${id}`}
             disabled={scheduling()}
-            onPress={() => {
+            onPress={async () => {
               const t = scheduleTask()
               if (t && scheduleRunning()) go({ name: 'task', id: t.id })
-              else void schedule()
+              else await schedule()
             }}
             class="mr-1 shrink-0 rounded-md bg-control px-2 py-0.5 active:opacity-70 disabled:opacity-50"
           >
             <Text class="text-xs text-foreground">{scheduling() ? '正在派' : scheduleRunning() ? '排期中 · 看过程' : 'AI 排期'}</Text>
-          </Button>
+          </ActionButton>
         </If>
         <Button testID={`today-meegle-open-${id}`} accessibilityLabel="在 Meegle 打开" onPress={() => void openUrl(props.i().url)} class="py-2.5 pr-4 pl-1 active:opacity-60">
           <Icon name="arrow-up-right" size={13} color="muted-foreground" />
@@ -213,14 +235,15 @@ function MeegleDevRow(props: { i: () => MeegleItem; cells: () => JSX.Element }) 
               placeholder="补充说明（可选），比如先只做列表页"
               class="flex-1 rounded-md border border-input bg-background px-3 py-1.5 text-sm text-foreground"
             />
-            <Button
+            <ActionButton
               testID={`today-meegle-develop-${id}`}
+              loading={busy()}
               disabled={busy() || active()}
-              onPress={() => void start()}
+              onPress={() => start()}
               class="rounded-md bg-primary px-3 py-1.5 active:opacity-70 disabled:opacity-40"
             >
               <Text class="text-sm text-primary-foreground">{st() === 'waiting_decision' ? '等你确认' : active() ? '它在做…' : main() ? '继续' : work() ? '重新开始' : '开始开发'}</Text>
-            </Button>
+            </ActionButton>
           </View>
           <If when={error()}>{(e) => <Text class="text-xs text-destructive">{e()}</Text>}</If>
         </View>
@@ -327,7 +350,7 @@ function BugRow(props: { i: () => MeegleItem; selected: boolean; onSelect: (v: b
         {(w) => (
           <Button testID={`meegle-bug-fixing-${id}`} onPress={() => go({ name: 'task', id: w().taskId })} class="mr-3 flex-row items-center gap-1.5 rounded-md bg-control px-2 py-0.5 active:opacity-70">
             <If when={bugFixActive(props.i())}>
-              <Spinner class="h-3 w-3 rounded-full border-2 border-primary/20 border-t-primary" />
+              <BusyIcon taskIds={() => [w().taskId]} testID={`meegle-bug-busy-${id}`} />
             </If>
             <Text class={`text-xs ${w().status === 'failed' ? 'text-destructive' : 'text-primary'}`}>{fixText(w())}</Text>
           </Button>
@@ -373,7 +396,9 @@ export function bugFixTarget(bugs: MeegleItem[]): { repo: string; branch: string
 
 /** 勾了缺陷之后出现的操作条：标新 / 老系统，或者一起派给它修 */
 function BatchBar(props: { picked: () => MeegleItem[]; onDone: () => void; lead: JSX.Element }) {
-  const busy = signal(false)
+  /** 正在做哪件：两件不能同时来，转圈只转对应的按钮 */
+  const acting = signal<'mark' | 'fix' | null>(null)
+  const busy = () => acting() !== null
   const error = signal<string | null>(null)
   const fixing = signal(false)
   const instruction = signal('')
@@ -391,24 +416,24 @@ function BatchBar(props: { picked: () => MeegleItem[]; onDone: () => void; lead:
   // 派活的幂等键：卡顿时点了两次「派给它修」也只建一条
   const fixKey = createSubmitKey()
   const canFix = () => where.ready() && !(where.choice() === AUTO && !where.request())
-  const run = async (fn: () => Promise<void>) => {
+  const run = async (what: 'mark' | 'fix', fn: () => Promise<void>) => {
     if (busy()) return
-    busy.set(true)
+    acting.set(what)
     error.set(null)
     try {
       await fn()
     } catch (e) {
       error.set(errText(e))
     } finally {
-      busy.set(false)
+      acting.set(null)
     }
   }
   const mark = (system: MeegleSystem | null) =>
-    run(async () => {
+    run('mark', async () => {
       meegleItems.set(await getApi().setMeegleSystem(props.picked().map((b) => b.id), system))
     })
   const fix = () =>
-    run(async () => {
+    run('fix', async () => {
       if (!canFix() || fixable().length === 0) return
       const prompt = bugFixPrompt(fixable(), instruction())
       const req = where.request()
@@ -424,7 +449,7 @@ function BatchBar(props: { picked: () => MeegleItem[]; onDone: () => void; lead:
     })
   // 新开 worktree 要拉远端、签出整个仓库，大仓要几十秒：按钮上说清楚在干什么
   const fixLabel = () => {
-    if (!busy()) return skipped() > 0 ? `派给它修 ${fixable().length} 条（${skipped()} 条已在修，跳过）` : `派给它修 ${fixable().length} 条`
+    if (acting() !== 'fix') return skipped() > 0 ? `派给它修 ${fixable().length} 条（${skipped()} 条已在修，跳过）` : `派给它修 ${fixable().length} 条`
     const req = where.request()
     return req && 'repo' in req ? `正在新开 ${req.branch}…` : '派出中…'
   }
@@ -436,15 +461,15 @@ function BatchBar(props: { picked: () => MeegleItem[]; onDone: () => void; lead:
         <Text class="flex-1 text-xs text-muted-foreground">{props.picked().length > 0 ? `已选 ${props.picked().length} 条` : '勾选后可以一起派给它修，或标新 / 老系统'}</Text>
         <If when={props.picked().length > 0}>
         <View testID="meegle-batch" class="flex-row items-center gap-2">
-        <Button testID="meegle-mark-new" disabled={busy()} onPress={() => void mark('new')} class={small}>
+        <ActionButton testID="meegle-mark-new" disabled={busy()} onPress={() => mark('new')} class={small}>
           <Text class="text-xs text-foreground">标为新系统</Text>
-        </Button>
-        <Button testID="meegle-mark-old" disabled={busy()} onPress={() => void mark('old')} class={small}>
+        </ActionButton>
+        <ActionButton testID="meegle-mark-old" disabled={busy()} onPress={() => mark('old')} class={small}>
           <Text class="text-xs text-foreground">标为老系统</Text>
-        </Button>
-        <Button testID="meegle-mark-auto" disabled={busy()} onPress={() => void mark(null)} class={small}>
+        </ActionButton>
+        <ActionButton testID="meegle-mark-auto" disabled={busy()} onPress={() => mark(null)} class={small}>
           <Text class="text-xs text-muted-foreground">恢复自动判断</Text>
-        </Button>
+        </ActionButton>
         <Button
           testID="meegle-fix-open"
           disabled={busy() || (!fixing() && fixable().length === 0)}
@@ -469,14 +494,15 @@ function BatchBar(props: { picked: () => MeegleItem[]; onDone: () => void; lead:
               placeholder="补充说明（可选），比如先别推状态"
               class="flex-1 rounded-md border border-input bg-background px-3 py-1.5 text-sm text-foreground"
             />
-            <Button
+            <ActionButton
               testID="meegle-fix-run"
+              loading={acting() === 'fix'}
               disabled={busy() || !canFix()}
-              onPress={() => void fix()}
+              onPress={() => fix()}
               class="rounded-md bg-primary px-3 py-1.5 active:opacity-70 disabled:opacity-40"
             >
               <Text class="text-sm text-primary-foreground">{fixLabel()}</Text>
-            </Button>
+            </ActionButton>
           </View>
         </View>
       </If>
@@ -492,6 +518,8 @@ function StoryGroup(props: { g: () => (typeof STORY_GROUPS)[number] & { items: M
   const isLater = (i: MeegleItem) => !!i.due && i.due > todayKey() && !(i.start && i.start <= todayKey())
   const now = computed(() => props.g().items.filter((i) => !isLater(i)))
   const later = computed(() => props.g().items.filter(isLater))
+  /** 折叠着也要看得到：里面几项服务端已经贴了技术文档 */
+  const withDocs = () => later().filter((i) => i.techDocs?.length).length
   return (
     <View testID={`today-meegle-group-${props.g().kind}`}>
       <MeegleGroupHeader title={props.g().title} dot={props.g().dot} count={props.g().items.length} />
@@ -506,6 +534,7 @@ function StoryGroup(props: { g: () => (typeof STORY_GROUPS)[number] & { items: M
         >
           <Disclosure open={showLater()} />
           <Text class="text-xs text-muted-foreground">{`还没开始的 ${later().length} 项`}</Text>
+          <Text testID={`meegle-later-docs-${props.g().kind}`} class={withDocs() ? 'text-xs text-primary' : 'hidden'}>{`${withDocs()} 项已有技术文档`}</Text>
         </Button>
         <If when={showLater()}>
           <Each of={later()} key={(i) => `${i.kind}:${i.id}`}>

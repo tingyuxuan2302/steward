@@ -17,8 +17,13 @@ export function slackObjectKey(m: Pick<SlackMessage, 'channel' | 'threadTs' | 'i
   return m.threadTs ? `slack:${m.channel}:${m.threadTs}` : m.isDm ? `slack:${m.channel}` : `slack:${m.channel}:${m.ts}`
 }
 
+/** 第一个匹配这条消息的剧本 */
+export function findSlackPlaybook(playbooks: Playbook[], m: Pick<SlackMessage, 'isDm'>): Playbook | null {
+  return playbooks.find((p) => p.trigger.source === 'slack' && (m.isDm ? p.trigger.dm !== false : p.trigger.mention !== false)) ?? null
+}
+
 export async function routeSlack(m: SlackMessage, deps: RouteDeps): Promise<Task | null> {
-  const pb = deps.playbooks.find((p) => p.trigger.source === 'slack' && (m.isDm ? p.trigger.dm !== false : p.trigger.mention !== false))
+  const pb = findSlackPlaybook(deps.playbooks, m)
   if (!pb) return null
   const objectKey = slackObjectKey(m)
   const trigger: SlackTrigger = {

@@ -58,6 +58,15 @@ test('a finished slack message task skips 待你过目; an adhoc one waits for r
   expect(endTurn(ledger, a.id, '做完了').reviewedAt).toBeNull()
 })
 
+test('AI 排期做完直接算完成，不用你确认；留了要你跟进的事照样提醒', () => {
+  const t = ledger.createTask({ source: 'adhoc', objectKey: 'meegle-schedule:1', prompt: '排期', cwd: '/' })
+  const r = endTurn(ledger, t.id, '已排到 01-06')
+  expect(r.status).toBe('done')
+  expect(r.reviewedAt).not.toBeNull()
+  const b = ledger.createTask({ source: 'adhoc', objectKey: 'meegle-schedule:2', prompt: '排期', cwd: '/' })
+  expect(endTurn(ledger, b.id, REPLY).status).toBe('waiting_you')
+})
+
 test('no follow-up section, no todo', () => {
   const t = ledger.createTask({ source: 'adhoc', prompt: 'x', cwd: '/' })
   endTurn(ledger, t.id, '做完了')
@@ -167,4 +176,17 @@ test('follow-ups of a todo it was asked to do rewrite that todo instead of pilin
   expect(open).toHaveLength(1)
   expect(open[0]).toMatchObject({ id: todo.id, title: '店铺子账号页：催审批', work: null })
   expect(open[0].detail).toContain('发 canary1-web')
+})
+
+test('接着做完又列了后续：改写自己记的那条，不覆盖周报替同一需求记的', () => {
+  const t = ledger.createTask({ source: 'adhoc', objectKey: 'meegle:24100011', prompt: '开发', cwd: '/' })
+  const own = ledger.createTodo({ taskId: t.id, title: '核验日志', detail: '旧', link: null, due: null, replyTarget: null })
+  const weekly = ledger.createTask({ source: 'adhoc', objectKey: 'weekly-report:2026-12-21', prompt: '周报', cwd: '/' })
+  const theirs = ledger.createTodo({ taskId: weekly.id, title: '推进 m-24100011 的开发节点', detail: '节点还停在开发中', link: null, due: null, replyTarget: null })
+  ledger.updateTask(t.id, { status: 'waiting_you' })
+  ledger.updateTask(t.id, { status: 'running' })
+  expect(ledger.getTodo(own.id)!.work?.taskId).toBe(t.id)
+  expect(endTurn(ledger, t.id, REPLY).status).toBe('waiting_you')
+  expect(ledger.getTodo(theirs.id)!.detail).toBe('节点还停在开发中')
+  expect(ledger.getTodo(own.id)!.detail).not.toBe('旧')
 })

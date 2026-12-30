@@ -1,19 +1,24 @@
 import { Text, View, computed, effect, keymap, openUrl, signal, untracked } from 'nsh'
-import { Button, Dialog, Input } from 'nsh/base'
+import { Button, Input } from 'nsh/base'
 import type { Task, TaskDetail } from '../../../protocol/src/index'
 import { getApi } from '../boot'
-import { awaitingReview, needsCompact, promptTitle, reopenLabel, taskMeegle, taskStatusText } from '../format'
-import { backTo, go, markFreshTask, route, takeFreshTask } from '../nav'
-import { activity, branches, decisions, mainTaskOf, meegleItems, setStories, state, storyDoneAt, storyOf, storyTasks, storyTitle, tasks, terminals, trackSidebar, upsertTasks } from '../store'
+import { ActionButton } from './ActionButton'
+import { canFinish, finishThings } from '../finishThing'
+import { thingOfTask, thingTitle } from './TodayView'
+import { needsCompact, promptTitle, reopenLabel, taskMeegle, taskStatusText } from '../format'
+import { backTo, go, markFreshTask, route, takeFreshTask, viewedWorktree } from '../nav'
+import { LinkText } from './LinkText'
+import { activity, branches, decisions, mainTaskOf, meegleItems, setStories, state, storyDoneAt, storyOf, storyTitle, taskMrUrl, tasks, terminals, trackSidebar, upsertTasks } from '../store'
 import { createTranscript } from '../transcript'
 import { DiffPane, GitPanel, GitPanelToggle, changesOf, watchChanges } from './ChangesView'
 import { ChatView } from './ChatView'
 import { ShellPanes } from './ShellPanes'
-import { TerminalBar, TerminalPane } from './TerminalPane'
+import { SkillSuggestList, createSkillSuggest } from './SkillSuggest'
 import { AttachmentList, DropZone } from './AttachmentBar'
 import { createAttachments, withAttachments } from '../attachments'
 import { createSubmitKey } from '../submitKey'
-import { closeDraft, draftPaths, draftTextOf, openDraft, saveDraftText } from '../drafts'
+import { closeDraft, draftModelOf, draftPaths, draftTextOf, openDraft, saveDraftModel, saveDraftText } from '../drafts'
+import { ModelSelect } from './ModelPicker'
 import { WorktreePicker, createWorktreeChoice, refreshWorktrees } from './WorktreePicker'
 import { WorktreeTabs, rememberViewed, shellsOf } from './WorktreeTabs'
 import { Icon } from './Icon'
@@ -22,11 +27,11 @@ import { SendButton, Toolbar } from './Chrome'
 /** 任务在哪干：worktree（仓库、分支、路径，可在 Finder 打开）；没指定就显示目录。可以换个 worktree 接着干 */
 function WorkspaceBar(props: { t: () => Task }) {
   const error = signal<string | null>(null)
-  const open = () => {
+  const open = async () => {
     const w = props.t().workspace
     if (!w) return
     error.set(null)
-    getApi()
+    await getApi()
       .openWorktree(w.path, 'finder')
       .catch((e: unknown) => error.set(`打开失败：${e instanceof Error ? e.message : String(e)}`))
   }
@@ -61,7 +66,7 @@ function WorkspaceBar(props: { t: () => Task }) {
       if (!where.isNew()) void move()
     })
   })
-  const picker = () => <WorktreePicker c={where} testID="task-move-worktree" branchTestID="task-move-branch" allowNone={false} disabled={busy()} label={null} compact onSubmit={() => void move()} />
+  const picker = () => <WorktreePicker c={where} testID="task-move-worktree" branchTestID="task-move-branch" allowNone={false} disabled={busy()} loading={busy()} label={null} compact onSubmit={() => void move()} />
   return (
     <View class="gap-1">
       <If
@@ -78,9 +83,9 @@ function WorkspaceBar(props: { t: () => Task }) {
         {(w) => (
           <View testID="task-workspace" class="flex-row flex-wrap items-center gap-x-2 gap-y-1.5">
             <Text class="min-w-40 flex-1 text-xs text-muted-foreground line-clamp-1">{w().path}</Text>
-            <Button testID="open-finder" onPress={open} class="rounded-md bg-control px-2 py-0.5 active:opacity-70">
+            <ActionButton testID="open-finder" onPress={open} class="rounded-md bg-control px-2 py-0.5 active:opacity-70">
               <Text class="text-xs text-foreground">Finder</Text>
-            </Button>
+            </ActionButton>
             {picker()}
           </View>
         )}
@@ -90,43 +95,17 @@ function WorkspaceBar(props: { t: () => Task }) {
   )
 }
 
-/** 对话页拉出来的终端抽屉：从底部滑出 claude 的终端，能看画面、直接按键；Esc / 点遮罩 / ✕ 关掉 */
-function TerminalDrawer(props: { id: string; hasTerminal: () => boolean; running: () => boolean; onClose: () => void }) {
-  return (
-    <Dialog
-      testID="terminal-drawer"
-      open
-      animation="slide"
-      accessibilityLabel="终端画面"
-      closeOnEscape
-      closeOnBackdropPress
-      onOpenChange={({ open }) => !open && props.onClose()}
-      backdropTestID="terminal-drawer-backdrop"
-      backdropClass="bg-black/40"
-      class="mt-auto h-[75%] w-full overflow-hidden rounded-t-xl bg-background"
-    >
-      <If
-        when={props.hasTerminal()}
-        else={
-          <View>
-            <TerminalBar onDismiss={props.onClose} />
-            <Text class="px-3 py-3 text-sm text-muted-foreground">这条任务没有在终端里跑过</Text>
-          </View>
-        }
-      >
-        <View class="flex-1">
-          <TerminalPane id={props.id} kind="claude" running={props.running} onDismiss={props.onClose} />
-        </View>
-      </If>
-    </Dialog>
-  )
-}
-
 /** 在同一个 worktree 里另开一条对话：发出第一句就是在这里新派一条任务 */
 export function NewChat(props: { path: string; onCancel: () => void }) {
   // 已经敲的字记在模块里：切走再回来还在
   const draft = signal(draftTextOf(props.path))
   effect(() => saveDraftText(props.path, draft()))
+  // 没选过就不带，由 agentd 按默认模型跑
+  const model = signal<string | null>(draftModelOf(props.path))
+  const pickModel = (m: string) => {
+    model.set(m)
+    saveDraftModel(props.path, m)
+  }
   const cancel = () => {
     closeDraft(props.path)
     props.onCancel()
@@ -134,6 +113,8 @@ export function NewChat(props: { path: string; onCancel: () => void }) {
   const sending = signal(false)
   const error = signal<string | null>(null)
   const files = createAttachments()
+  // 打「/」弹出可调起的 skill：还没有任务，按 worktree 列
+  const skills = createSkillSuggest({ at: () => ({ path: props.path }), draft, setDraft: (v) => draft.set(v) })
   const key = createSubmitKey()
   const canSend = () => (!!draft().trim() || files.items().length > 0) && !sending() && !files.busy()
   const submit = async () => {
@@ -145,7 +126,7 @@ export function NewChat(props: { path: string; onCancel: () => void }) {
       // 这个需求已经有主对话了：这条只是附属的，不影响需求状态，也不单独进今日 TODO
       const story = storyOf({ objectKey: null, workspace: { path: props.path, branch: branches().get(props.path)?.branch ?? null } as Task['workspace'] })
       const side = !!story && !!mainTaskOf(story)
-      const task = await getApi().createTask(prompt, { path: props.path }, null, key.for(prompt), side)
+      const task = await getApi().createTask(prompt, { path: props.path }, null, key.for(JSON.stringify([prompt, model()])), side, model())
       key.reset()
       closeDraft(props.path)
       upsertTasks([task])
@@ -165,6 +146,7 @@ export function NewChat(props: { path: string; onCancel: () => void }) {
         <Text class="text-xs text-muted-foreground line-clamp-1">{`在 ${props.path} 里开一个新的 claude`}</Text>
       </View>
       <DropZone a={files} class="gap-2">
+        <SkillSuggestList s={skills} testID="new-chat-skills" />
         <View class="flex-row items-end gap-2">
           <Input
             testID="new-chat-input"
@@ -181,9 +163,10 @@ export function NewChat(props: { path: string; onCancel: () => void }) {
           <Button testID="new-chat-cancel" onPress={cancel} class="rounded-md bg-control px-4 py-2 active:opacity-70">
             <Text class="text-sm text-foreground">取消</Text>
           </Button>
-          <SendButton testID="new-chat-send" disabled={!canSend()} busy={sending()} onPress={() => void submit()} />
+          <SendButton testID="new-chat-send" disabled={!canSend()} busy={sending()} onPress={() => submit()} />
         </View>
         <AttachmentList a={files} testID="new-chat-files" />
+        <ModelSelect testID="new-chat-model" current={() => model() ?? state()?.defaultModel ?? null} onPick={pickModel} disabled={sending} />
         <If when={error()}>{(e) => <Text class="text-xs text-destructive">{e()}</Text>}</If>
       </DropZone>
     </View>
@@ -258,10 +241,12 @@ export function TaskDetailView(props: { id: string }) {
   // 记住这个 worktree 上次看的是哪条，从侧边栏点回来接着看
   effect(() => {
     const p = task()?.workspace?.path
-    if (p) untracked(() => rememberViewed(p, props.id))
+    if (!p) return
+    untracked(() => {
+      rememberViewed(p, props.id)
+      viewedWorktree.set({ taskId: props.id, path: p })
+    })
   })
-  /** 这个任务的 claude 跑过终端（runner: terminal） */
-  const hasTerminal = () => (terminals().get(props.id) ?? detail()?.terminal ?? null) !== null
   /** 刚新开的会话：对话输入框一出现就拿到焦点 */
   const fresh = takeFreshTask(props.id)
   const workspacePath = () => task()?.workspace?.path ?? null
@@ -287,8 +272,6 @@ export function TaskDetailView(props: { id: string }) {
     const ms = meegle()
     return (ms.find((m) => m.kind === 'issue' && m.title) ?? ms.find((m) => m.title))?.title ?? null
   }
-  /** 对话页拉出来的终端抽屉：临时看一眼 claude 的终端画面，看完关掉 */
-  const drawer = signal(false)
   /**
    * 在这个 worktree 里另开一条对话：页签栏出一个「新对话」草稿，下面换成输入框。
    * 草稿按 worktree 记在模块里（切到别的页签再回来还在），这里只记当前看的是不是它。
@@ -365,83 +348,86 @@ export function TaskDetailView(props: { id: string }) {
   const cancelError = signal<string | null>(null)
   const retryable = () => task()?.status === 'failed' || task()?.status === 'cancelled'
   const retrying = signal(false)
-  const retry = () => {
+  const retry = async () => {
     if (retrying()) return
     retrying.set(true)
     cancelError.set(null)
-    void getApi()
+    await getApi()
       .retryTask(props.id)
       .then((t) => upsertTasks([t]))
       .catch((e: unknown) => cancelError.set(`重新运行失败：${e instanceof Error ? e.message : String(e)}`))
       .finally(() => retrying.set(false))
   }
-  /** 它留了事给你跟进：你确认都处理完了才记为「已完成」（顺带勾掉它记下的待办） */
-  const finishable = () => task()?.status === 'waiting_you' && !isMain()
+  /** 这个对话所属的那件事都停下了：在这里也能「确认完成」；附属对话不代表整件事，不放 */
+  const thing = () => {
+    const t = task()
+    if (!t || t.side) return null
+    const x = thingOfTask(t.id, story())
+    return x && canFinish(x) ? x : null
+  }
+  /** 找不到所属的事时的退路（待办以后才截止等），它留了事给你跟进：你确认都处理完了才记为「已完成」（顺带勾掉它记下的待办） */
+  const finishable = () => task()?.status === 'waiting_you' && !thing()
   const finishing = signal(false)
-  const finish = () => {
+  const finish = async () => {
     if (finishing()) return
     finishing.set(true)
     cancelError.set(null)
-    void getApi()
+    await getApi()
       .finishWaiting(props.id)
       .then((t) => upsertTasks([t]))
       .catch((e: unknown) => cancelError.set(`标记完成失败：${e instanceof Error ? e.message : String(e)}`))
       .finally(() => finishing.set(false))
   }
 
-  /** 需求完成只由你点：相关的卡片、待办、在等的一起收掉，可以撤回 */
+  /** 你确认过整个需求完成：能撤回；又有新活会自动恢复成没完成 */
   const storyDone = () => (story() ? storyDoneAt(story()!) : null)
-  const storyBusy = () => {
+  const reopeningStory = signal(false)
+  const reopenStory = async () => {
     const id = story()
-    return !!id && storyTasks(id).open.some((t) => t.status === 'queued' || t.status === 'running')
-  }
-  const closing = signal(false)
-  const storyNote = signal<string | null>(null)
-  const toggleStory = (done: boolean) => {
-    const id = story()
-    if (!id || closing()) return
-    closing.set(true)
+    if (!id || reopeningStory()) return
+    reopeningStory.set(true)
     cancelError.set(null)
-    storyNote.set(null)
-    void (done ? getApi().finishStory(id) : getApi().reopenStory(id))
-      .then((r) => {
-        setStories(r.stories)
-        if (done && r.kept > 0) storyNote.set(`还有 ${r.kept} 条没到点的提醒留着，到点照样提醒你`)
-      })
-      .catch((e: unknown) => cancelError.set(`${done ? '标记需求完成' : '撤回'}失败：${e instanceof Error ? e.message : String(e)}`))
-      .finally(() => closing.set(false))
+    await getApi()
+      .reopenStory(id)
+      .then((r) => setStories(r.stories))
+      .catch((e: unknown) => cancelError.set(`撤回失败：${e instanceof Error ? e.message : String(e)}`))
+      .finally(() => reopeningStory.set(false))
   }
   /** 主对话跑完一轮不等于需求做完：别写「已完成」 */
-  const statusText = (t: Task) => (isMain() && t.status === 'done' && !awaitingReview(t) ? '这一轮做完了' : taskStatusText(t))
+  const statusText = (t: Task) => (isMain() && t.status === 'done' ? '这一轮做完了' : taskStatusText(t))
 
   /** 已完成的：撤回到你记为完成之前的状态（没记过的回到「待你处理」） */
-  const reopenable = () => task()?.status === 'done' && !!task()?.reviewedAt && !storyDone()
+  const reopenable = () => {
+    const t = task()
+    if (t?.status !== 'done' || !t.reviewedAt || storyDone()) return false
+    // 需求按整件事确认、撤回；单条对话只有能退回「等待回复」「待你跟进」的才给
+    return !story() || t.undoStatus === 'waiting_reply' || t.undoStatus === 'waiting_you'
+  }
   const reopening = signal(false)
-  const reopen = () => {
+  const reopen = async () => {
     if (reopening()) return
     reopening.set(true)
     cancelError.set(null)
-    void getApi()
+    await getApi()
       .reopenTask(props.id)
       .then((t) => upsertTasks([t]))
       .catch((e: unknown) => cancelError.set(`撤回失败：${e instanceof Error ? e.message : String(e)}`))
       .finally(() => reopening.set(false))
   }
 
-  /** 做完了等你确认：你点了才进「已完成」 */
+  /** 确认整件事完成 */
   const reviewing = signal(false)
   // 标题下那排链接和按钮：一个都没有时整排收起，不留空隙
   const hasHeaderActions = () => {
     const t = task()
-    return !!t && (meegle().length > 0 || !!story() || finishable() || awaitingReview(t) || reopenable() || retryable())
+    return !!t && (meegle().length > 0 || !!storyDone() || finishable() || !!thing() || reopenable() || retryable())
   }
-  const review = () => {
-    if (reviewing()) return
+  const review = async () => {
+    const x = thing()
+    if (reviewing() || !x) return
     reviewing.set(true)
     cancelError.set(null)
-    void getApi()
-      .reviewTasks([props.id])
-      .then(upsertTasks)
+    await finishThings([x], thingTitle(x))
       .catch((e: unknown) => cancelError.set(`标记失败：${e instanceof Error ? e.message : String(e)}`))
       .finally(() => reviewing.set(false))
   }
@@ -472,9 +458,7 @@ export function TaskDetailView(props: { id: string }) {
           <If when={task()} else={<Text class="text-sm text-muted-foreground">加载中…</Text>}>
             {(t) => (
               <View class="gap-2">
-                <Text testID="task-title" class="text-lg font-semibold text-foreground line-clamp-2">
-                  {meegleTitle() ?? promptTitle(t().prompt)}
-                </Text>
+                <LinkText testID="task-title" class="text-lg font-semibold text-foreground line-clamp-2" text={() => meegleTitle() ?? promptTitle(t().prompt)} mrUrl={taskMrUrl(props.id)} />
                 <View class={`flex-row flex-wrap items-center gap-x-3 gap-y-1.5 ${hasHeaderActions() ? '' : 'hidden'}`}>
                   <Each of={meegle()} key={(m) => m.id}>
                     {(m) => (
@@ -484,41 +468,35 @@ export function TaskDetailView(props: { id: string }) {
                       </Button>
                     )}
                   </Each>
-                  <If when={story() && !storyDone()}>
-                    <Button testID="story-finish" disabled={closing() || storyBusy()} onPress={() => toggleStory(true)} class="rounded-md bg-control px-2 py-0.5 active:opacity-70 disabled:opacity-40">
-                      <Text class="text-xs text-foreground">需求完成</Text>
-                    </Button>
-                  </If>
                   <If when={storyDone()}>
                     <View class="flex-row items-center gap-2">
                       <Text testID="story-done" class="text-xs text-success-text">需求已完成</Text>
-                      <Button testID="story-reopen" disabled={closing()} onPress={() => toggleStory(false)} class="rounded-md bg-control px-2 py-0.5 active:opacity-70 disabled:opacity-40">
+                      <ActionButton testID="story-reopen" disabled={reopeningStory()} onPress={reopenStory} class="rounded-md bg-control px-2 py-0.5 active:opacity-70 disabled:opacity-40">
                         <Text class="text-xs text-foreground">撤回</Text>
-                      </Button>
+                      </ActionButton>
                     </View>
                   </If>
                   <If when={finishable()}>
-                    <Button testID={`finish-${t().id}`} disabled={finishing()} onPress={finish} class="rounded-md bg-control px-2 py-0.5 active:opacity-70 disabled:opacity-40">
+                    <ActionButton testID={`finish-${t().id}`} disabled={finishing()} onPress={finish} class="rounded-md bg-control px-2 py-0.5 active:opacity-70 disabled:opacity-40">
                       <Text class="text-xs text-foreground">标记完成</Text>
-                    </Button>
+                    </ActionButton>
                   </If>
-                  <If when={awaitingReview(t())}>
-                    <Button testID={`review-${t().id}`} disabled={reviewing()} onPress={review} class="rounded-md bg-control px-2 py-0.5 active:opacity-70 disabled:opacity-40">
+                  <If when={!!thing()}>
+                    <ActionButton testID={`review-${t().id}`} disabled={reviewing()} onPress={review} class="rounded-md bg-control px-2 py-0.5 active:opacity-70 disabled:opacity-40">
                       <Text class="text-xs text-foreground">确认完成</Text>
-                    </Button>
+                    </ActionButton>
                   </If>
                   <If when={reopenable()}>
-                    <Button testID={`reopen-${t().id}`} disabled={reopening()} onPress={reopen} class="rounded-md bg-control px-2 py-0.5 active:opacity-70 disabled:opacity-40">
+                    <ActionButton testID={`reopen-${t().id}`} disabled={reopening()} onPress={reopen} class="rounded-md bg-control px-2 py-0.5 active:opacity-70 disabled:opacity-40">
                       <Text class="text-xs text-foreground">{reopenLabel(t())}</Text>
-                    </Button>
+                    </ActionButton>
                   </If>
                   <If when={retryable()}>
-                    <Button testID={`retry-${t().id}`} disabled={retrying()} onPress={retry} class="rounded-md bg-control px-2 py-0.5 active:opacity-70 disabled:opacity-40">
+                    <ActionButton testID={`retry-${t().id}`} disabled={retrying()} onPress={retry} class="rounded-md bg-control px-2 py-0.5 active:opacity-70 disabled:opacity-40">
                       <Text class="text-xs text-foreground">重新运行</Text>
-                    </Button>
+                    </ActionButton>
                   </If>
                 </View>
-                <If when={storyNote()}>{(n) => <Text class="text-xs text-muted-foreground">{n()}</Text>}</If>
                 <If when={cancelError()}>{(e) => <Text class="text-xs text-destructive">{e()}</Text>}</If>
                 <WorkspaceBar t={t} />
               </View>
@@ -527,11 +505,8 @@ export function TaskDetailView(props: { id: string }) {
         </View>
         {/* 对话一直挂着，切走只是藏起来：回来是原样，不重建不重拉 */}
         <View class={`flex-1 px-5 pt-3 pb-3 ${covered() ? 'hidden' : ''}`}>
-          <ChatView task={task} statusText={statusText} taskId={props.id} tr={tr} running={running} undelivered={() => (running() || task()?.status === 'queued' ? (task()?.resumePrompt ?? null) : null)} compacting={() => task()?.status === 'queued' && needsCompact(task()?.model, task()?.contextTokens)} alive={alive} pending={() => task()?.pendingConfirm ?? null} dialog={() => task()?.terminalDialog ?? null} background={() => task()?.waitingBackground ?? null} awaiting={() => decisions().some((d) => d.taskId === props.id)} onShowTerminal={() => drawer.set(true)} visible={() => !covered() && !drawer()} autoFocus={fresh} />
+          <ChatView task={task} statusText={statusText} taskId={props.id} tr={tr} running={running} undelivered={() => (running() || task()?.status === 'queued' || task()?.status === 'failed' ? (task()?.resumePrompt ?? null) : null)} compacting={() => task()?.status === 'queued' && (task()?.queuedFor ? task()?.queuedFor === 'compacting' : needsCompact(task()?.model, task()?.contextTokens))} alive={alive} pending={() => task()?.pendingConfirm ?? null} dialog={() => task()?.terminalDialog ?? null} background={() => task()?.waitingBackground ?? null} awaiting={() => decisions().some((d) => d.taskId === props.id)} visible={() => !covered()} autoFocus={fresh} />
         </View>
-        <If when={drawer()}>
-          <TerminalDrawer id={props.id} hasTerminal={hasTerminal} running={running} onClose={() => drawer.set(false)} />
-        </If>
       </View>
       <Each of={changes() ? [changes()!] : []} key={(c) => c.path}>
         {(c) => (

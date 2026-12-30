@@ -83,7 +83,7 @@ for (const scheme of ['light', 'dark'] as const)
     await app.waitUntil(() => app.requests().some((r) => r.url === `${B}/tasks/side`))
     expect(label(app, 'id:task-title')).toBe(NAME)
     await app.press(`id:side-group-${WT.path}`)
-    await app.waitFor('id:story-finish')
+    await app.waitFor('id:wt-tab-title-dev')
     await app.press('id:wt-tab-history')
     await app.chooseMenuItem(`${formatTime(plan.createdAt)}  出计划`)
     await app.waitFor('id:wt-tab-plan')
@@ -115,45 +115,123 @@ test('今日页待办按需求收成一行；排期覆盖今天的在 Meegle 区
   await app.waitFor('text:继续')
   await shot(app, 'today-open')
   await app.press(`id:thing-open-${ID}`)
-  await app.waitFor('id:story-finish')
+  await app.waitFor('id:wt-tab-title-dev')
   expect(label(app, 'id:wt-tab-title-dev')).toBe('主对话')
 })
 
-test('一轮做完只在「待你处理」占一行；确认之后写「这一轮做完了」，不写已完成', async () => {
+test('需求的对话跑完：只要确认整个需求，确认后能撤回；对话自己写「这一轮做完了」', async () => {
   const done = { ...dev, status: 'done' }
-  const seen = { ...done, reviewedAt: '2026-12-22T00:00:00.000Z' }
   const app = await start(
-    { [`GET ${B}/todos?status=open`]: { body: [] }, [`POST ${B}/tasks/review`]: { body: [seen] } },
+    { [`GET ${B}/todos?status=open`]: { body: [] }, [`POST ${B}/things/finish`]: { body: { kept: 0, stories: stories('2026-12-22T03:00:00.000Z') } } },
     [side, done, plan],
   )
   await app.waitFor('id:thing-review:dev')
-  expect(app.shows(`id:today-meegle-${ID}`)).toBe(true)
   await shot(app, 'review')
+  // 展开后里面的对话没有自己的「确认完成」
+  await app.press('id:thing-review:dev')
+  await app.waitFor('id:review-task-dev')
+  expect(app.shows('id:review-done-dev')).toBe(false)
+  // 没有遗留的待办也先弹窗问，取消就不动
   await app.press('id:thing-reviewed-review:dev')
+  await app.waitFor('id:finish-ask-what')
+  expect(label(app, 'id:finish-ask-what')).toBe(NAME)
+  await app.press('id:finish-ask-cancel')
+  await app.waitUntil(() => !app.shows('id:finish-ask-cancel'))
+  expect(app.requests().some((r) => r.url === `${B}/things/finish`)).toBe(false)
+  await app.press('id:thing-reviewed-review:dev')
+  await app.press('id:finish-ask-ok')
   await app.waitUntil(() => !app.shows('id:thing-review:dev'))
-  // 确认了，需求还没完成：仍在 Meegle 区里
-  await app.waitFor(`id:today-meegle-${ID}`)
+  const post = app.requests().find((r) => r.url === `${B}/things/finish`)!
+  expect(JSON.parse(post.body as string)).toEqual({ storyId: ID, taskIds: ['dev'], todoIds: [] })
   await app.press(`id:side-group-${WT.path}`)
   await app.waitFor('text:/^这一轮做完了/')
+  expect(app.shows('id:story-reopen')).toBe(true)
+  expect(app.shows('id:reopen-dev')).toBe(false)
 })
 
-test('需求完成由你点，能撤回；有对话在跑时点不了', async () => {
+test('对话早看过了、还剩没做的待办：事项行和任务页都能确认，先列出会一起收掉的', async () => {
+  const seen = { ...dev, status: 'done', reviewedAt: '2026-12-22T00:00:00.000Z', undoStatus: 'done' }
+  const app = await start(
+    { [`POST ${B}/things/finish`]: { body: { kept: 0, stories: stories('2026-12-22T03:00:00.000Z') } } },
+    [side, seen, plan],
+  )
+  await app.waitFor('id:thing-reviewed-todo:td1')
+  await shot(app, 'finish-today')
+  await app.press(`id:side-group-${WT.path}`)
+  await app.waitFor('id:review-dev')
+  await shot(app, 'finish-task')
+  expect(app.shows('id:reopen-dev')).toBe(false)
+  await app.press('id:review-dev')
+  await app.waitFor('id:finish-ask-item-td1')
+  await app.keyboard.press('escape')
+  await app.waitUntil(() => !app.shows('id:finish-ask-item-td1'))
+  expect(app.requests().some((r) => r.url === `${B}/things/finish`)).toBe(false)
+  // 真机上弹窗淡出要一拍，收完才点得到底下的按钮
+  await app.wait(400)
+  await app.press('id:review-dev')
+  await app.press('id:finish-ask-ok')
+  await app.waitUntil(() => app.requests().some((r) => r.url === `${B}/things/finish`))
+  const post = app.requests().find((r) => r.url === `${B}/things/finish`)!
+  expect(JSON.parse(post.body as string)).toEqual({ storyId: ID, taskIds: [], todoIds: ['td1'] })
+  await app.waitFor('id:story-done')
+})
+
+test('同一个需求多出一项时，展开着的回话卡片不收起、写到一半的字还在', async () => {
+  const card = {
+    id: 'q1', taskId: 'dev', source: 'adhoc', from: null, question: '要不要现在提测？', context: 'c', suggestion: '提吧', replyTarget: null,
+    status: 'pending', answer: null, createdAt: '2026-12-21T05:00:00.000Z', answeredAt: null, workspace: null, openQuestions: [],
+  }
+  const app = await start({ [`GET ${B}/todos?status=open`]: { body: [] }, [`GET ${B}/decisions*`]: { body: [card] } })
+  await app.press('id:thing-d:q1')
+  await app.waitFor('id:decision-text-q1')
+  await app.clear('id:decision-text-q1')
+  await app.type('id:decision-text-q1', '先等等')
+  await app.keyboard.press('ctrl+y')
+  await app.waitFor('text:/顺手记一条/')
+  expect(app.shows('id:decision-text-q1')).toBe(true)
+  expect(app.value('id:decision-text-q1')).toBe('先等等')
+  // 去别的页再回来，写到一半的字还在
+  await app.press(`id:thing-open-${ID}`)
+  await app.waitFor('id:decision-text-q1')
+  expect(app.value('id:decision-text-q1')).toBe('先等等')
+})
+
+test('确认完成弹窗里的待办能直接去对应的对话；周报替需求记的、手动加的去需求主对话', async () => {
+  const seen = { ...dev, status: 'done', reviewedAt: '2026-12-22T00:00:00.000Z' }
+  const weekly = task('weekly', 22, { objectKey: 'weekly-report:2026-12-21', prompt: '/weekly-report', reviewedAt: '2026-12-22T00:00:00.000Z' })
+  const long = `推进 Meegle 上 m-${ID} 的后台前端开发节点，再把提测说明和分支名补到评论区`
+  const app = await start(
+    { [`GET ${B}/todos?status=open`]: { body: [todo('td1', 'dev', '走查 SSO 页面'), todo('td2', 'weekly', long), { ...todo('td3', '', `问下 m-${ID} 的上线时间`), taskId: null }] } },
+    [side, seen, plan, weekly],
+  )
+  await app.press('text:确认完成')
+  await app.waitFor('id:finish-ask-item-td2')
+  await app.wait(400)
+  await shot(app, 'finish-ask')
+  await app.press('id:finish-ask-item-td2')
+  await app.waitFor('id:wt-tab-title-dev')
+  expect(app.shows('id:finish-ask-cancel')).toBe(false)
+  expect(app.requests().some((r) => r.url === `${B}/things/finish`)).toBe(false)
+})
+
+test('确认完成失败：原因写在点的那一行下面，待办不动', async () => {
+  const seen = { ...dev, status: 'done', reviewedAt: '2026-12-22T00:00:00.000Z' }
+  const app = await start({ [`POST ${B}/things/finish`]: { status: 404, body: { error: 'not found' } } }, [side, seen, plan])
+  await app.press('id:thing-reviewed-todo:td1')
+  await app.press('id:finish-ask-ok')
+  await app.waitFor('id:thing-finish-error-todo:td1')
+  await shot(app, 'finish-error')
+  expect(app.shows('id:thing-todo:td1')).toBe(true)
+})
+
+test('以前标过「需求完成」的还能撤回', async () => {
   const app = await start({
-    [`POST ${B}/stories/${ID}/finish`]: { body: { kept: 1, stories: stories('2026-12-22T03:00:00.000Z') } },
+    [`GET ${B}/state`]: { body: { paused: false, running: 0, queued: 0, decisions: 0, slack: { status: 'ok', detail: '' }, stories: stories('2026-12-22T03:00:00.000Z'), version: '0.1.0' } },
     [`POST ${B}/stories/${ID}/reopen`]: { body: { kept: 0, stories: stories() } },
   })
   await app.press(`id:side-group-${WT.path}`)
-  await app.press('id:story-finish')
-  await app.waitFor('id:story-done')
-  await app.waitFor('text:/还有 1 条没到点的提醒/')
-  await shot(app, 'done')
   await app.press('id:story-reopen')
-  await app.waitFor('id:story-finish')
-
-  const busy = await start({}, [{ ...dev, status: 'running' }, plan])
-  await busy.press(`id:side-group-${WT.path}`)
-  await busy.waitFor('id:story-finish')
-  expect(busy.enabled('id:story-finish')).toBe(false)
+  await app.waitUntil(() => !app.shows('id:story-done'))
 })
 
 test('需求页里「＋」开的是附属对话', async () => {
@@ -161,11 +239,37 @@ test('需求页里「＋」开的是附属对话', async () => {
   await app.press(`id:side-group-${WT.path}`)
   await app.press('id:wt-tab-new')
   await app.chooseMenuItem('新对话')
+  // 真机上原生菜单选完要过一拍才切过去
+  await app.waitFor('id:new-chat-input')
   await app.type('id:new-chat-input', '问一句')
   await app.press('id:new-chat-send')
   await app.waitUntil(() => app.requests().some((r) => r.method === 'POST' && r.url === `${B}/tasks`))
   const post = app.requests().find((r) => r.method === 'POST' && r.url === `${B}/tasks`)!
   expect(JSON.parse(post.body as string)).toMatchObject({ prompt: '问一句', side: true, workspace: { path: WT.path } })
+})
+
+test('新对话能选模型：切走再回来还在，发出去带上', async () => {
+  const app = await start({ [`POST ${B}/tasks`]: { status: 201, body: { ...side, id: 'side', status: 'queued' } } })
+  await app.press(`id:side-group-${WT.path}`)
+  await app.press('id:wt-tab-new')
+  await app.chooseMenuItem('新对话')
+  await app.waitFor('id:new-chat-model')
+  await app.press('id:new-chat-model')
+  await app.waitFor('text:Sonnet 5.6  claude-sonnet-5-6')
+  await shot(app, 'new-chat-model-open')
+  await app.press('text:Sonnet 5.6  claude-sonnet-5-6')
+  await app.waitUntil(() => app.texts().includes('Sonnet 5.6'))
+  await app.press('id:wt-tab-dev')
+  await app.waitUntil(() => !app.shows('id:new-chat-model'))
+  await app.press('id:wt-tab-draft')
+  await app.waitFor('id:new-chat-model')
+  expect(app.texts()).toContain('Sonnet 5.6')
+  await app.type('id:new-chat-input', '问一句')
+  await shot(app, 'new-chat-model')
+  await app.press('id:new-chat-send')
+  await app.waitUntil(() => app.requests().some((r) => r.method === 'POST' && r.url === `${B}/tasks`))
+  const post = app.requests().find((r) => r.method === 'POST' && r.url === `${B}/tasks`)!
+  expect(JSON.parse(post.body as string)).toMatchObject({ prompt: '问一句', model: 'claude-sonnet-5-6' })
 })
 
 test('对话太长要先压缩：刚发的话立刻显示成气泡，并写明在压缩', async () => {
@@ -176,4 +280,53 @@ test('对话太长要先压缩：刚发的话立刻显示成气泡，并写明�
   await app.waitFor('text:你继续做')
   expect(label(app, 'id:chat-preparing')).toContain('先压缩上下文')
   await shot(app, 'compacting')
+})
+
+test('排队的对话写明在等什么；没在动的不转圈，在压缩的不说排队', async () => {
+  const q = (id: string, queuedFor: string | null, extra = {}) => ({ ...dev, id, prompt: `任务 ${id}`, status: 'queued', startedAt: null, cwd: `/w/${id}`, workspace: null, objectKey: null, sessionId: null, queuedFor, ...extra })
+  const app = await start({
+    [`GET ${B}/tasks?status=queued,running,waiting_reply,waiting_you`]: {
+      body: [q('q1', 'limit'), q('q2', 'compacting'), q('q3', 'same_object'), q('q4', null), q('q5', 'paused'), q('q6', 'asleep')],
+    },
+  })
+  await app.waitFor('id:running-chat-q1')
+  await app.waitFor('text:排队中 · 同时执行的任务已达上限')
+  await app.waitFor('text:正在压缩上下文')
+  await app.waitFor('text:排队中 · 等同一件事的上一个任务')
+  await app.waitFor('text:排队中 · 已暂停，恢复后开跑')
+  await app.waitFor('text:排队中 · 等电脑唤醒')
+  await app.waitFor('text:排队中')
+  expect(app.shows('id:running-chat-queued-q1')).toBe(true)
+  expect(app.shows('id:running-chat-queued-q2')).toBe(false)
+  await shot(app, 'queued-reasons')
+})
+
+test('全局任务平铺在项目上面，没有「全局」这一层；排期任务写需求名，需求已有一行的并进去、能从页签点到', async () => {
+  const loose = (id: string, o: Record<string, unknown>) => task(id, 23, { objectKey: null, cwd: '/', status: 'done', ...o })
+  const schedule = (id: string, story: string, name: string) =>
+    loose(id, { objectKey: `meegle-schedule:${story}`, prompt: `给 Meegle 需求 ${story}「${name}」的「后台前端开发」节点排期，直接写进 Meegle，不用问我。\n链接：x` })
+  const app = await start({}, [loose('disk', { prompt: '优化磁盘空间' }), schedule('sch-new', '24100099', '【A】注册「新」流程'), schedule('sch-sso', ID, NAME), side, planning, dev, plan])
+  await app.waitFor('id:side-group-task:disk')
+  expect(app.shows('text:全局')).toBe(false)
+  expect(label(app, 'id:side-title-task:disk')).toBe('优化磁盘空间')
+  expect(label(app, 'id:side-title-task:sch-new')).toBe('排期 · 【A】注册「新」流程')
+  // 在项目上面、和项目行左对齐
+  const row = app.layout('id:side-group-task:disk')!
+  const repo = app.layout('id:side-repo-fe')!
+  expect(row.y < repo.y).toBe(true)
+  expect(row.x).toBe(repo.x)
+  await shot(app, 'loose')
+  // 项目折叠起来，平铺的不受影响
+  await app.press('id:side-repo-fe')
+  await app.waitUntil(() => !app.shows(`id:side-group-${WT.path}`))
+  expect(app.shows('id:side-group-task:disk')).toBe(true)
+  await app.press('id:side-repo-fe')
+  // 需求已经有一行：不另占行，点进主对话，排期在旁边的页签里
+  expect(app.shows('id:side-group-task:sch-sso')).toBe(false)
+  await app.waitFor(`id:side-group-${WT.path}`)
+  await app.press(`id:side-group-${WT.path}`)
+  await app.waitFor('id:wt-tab-title-dev')
+  await app.press('id:wt-tab-sch-sso')
+  await app.waitUntil(() => app.requests().some((r) => r.url === `${B}/tasks/sch-sso`))
+  await app.waitFor('id:wt-tab-dev')
 })

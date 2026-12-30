@@ -2,6 +2,7 @@ import type { JSX } from 'nsh'
 import { Text, View } from 'nsh'
 import { Button, TitleBar } from 'nsh/base'
 import { Icon } from './Icon'
+import { ActionButton } from './ActionButton'
 import { LoginBanner } from './LoginBanner'
 import type { Pane } from '../paneWidth'
 
@@ -82,9 +83,11 @@ export function ListCard(props: { children: JSX.Element }) {
 }
 
 /** 输入框右边的圆形发送按钮 */
-export function SendButton(props: { testID: string; disabled: boolean; busy?: boolean; onPress: () => void }) {
+export function SendButton(props: { testID: string; disabled: boolean; busy?: boolean; onPress: () => Promise<unknown> }) {
   return (
-    <Button
+    <ActionButton
+      icon
+      loading={props.busy}
       testID={props.testID}
       accessibilityLabel={props.busy ? '发送中' : '发送'}
       disabled={props.disabled}
@@ -92,7 +95,7 @@ export function SendButton(props: { testID: string; disabled: boolean; busy?: bo
       class="h-8 w-8 shrink-0 items-center justify-center rounded-full bg-primary active:opacity-70 disabled:opacity-30"
     >
       <Icon name="arrow-up" size={16} color="primary-foreground" strokeWidth={2.5} />
-    </Button>
+    </ActionButton>
   )
 }
 

@@ -46,7 +46,7 @@ export function agentToolServer(ctx: AgentToolContext) {
       ),
       tool(
         "send_slack_message",
-        "以用户本人身份在 Slack 发消息：私信别人（channel_id 填对方用户 ID 或私信频道 ID）、发到某个频道、或回到某个线程（带 thread_ts）。对外发 Slack 消息一律用它，不要用 Slack 插件的 slack_send_message（那个会自动带 Claude 署名）。回本任务来源会话用 reply_slack。发私信后对方回了会自动接着这个会话叫你继续。",
+        "以用户本人身份在 Slack 发消息：私信别人（channel_id 填对方用户 ID 或私信频道 ID）、发到某个频道、或回到某个线程（带 thread_ts）。这是备用：对外发 Slack 消息默认用 Slack 插件的 slack_send_message（会带「via Claude」标志），只有插件不可用时才用它。回本任务来源会话用 reply_slack。发私信后对方回了会自动接着这个会话叫你继续。",
         {
           channel_id: z
             .string()

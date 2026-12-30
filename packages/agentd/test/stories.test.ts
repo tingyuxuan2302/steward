@@ -7,7 +7,7 @@ import { answerDecision } from "../src/decisions.js";
 import { Ledger } from "../src/ledger/ledger.js";
 import { startMeegleDev } from "../src/meegle/develop.js";
 import { ensureDataDir, resolvePaths } from "../src/paths.js";
-import { continueMain, finishStory, reopenStory } from "../src/stories.js";
+import { continueMain, finishStory, finishThing, reopenStory } from "../src/stories.js";
 import { storyIdOf } from "../src/todo-thread.js";
 
 const ID = "24100011";
@@ -147,4 +147,47 @@ test("需求名字记下来：同名不重复推", () => {
   ledger.rememberStories([{ id: ID, title: "统一登录" }]);
   expect(seen).toHaveLength(1);
   expect(ledger.stories()).toEqual({ [ID]: { title: "统一登录", doneAt: null } });
+});
+
+test("确认需求完成：对话早看过了，周报替它记的待办也一起收；又发了卡片就先不收", () => {
+  const t = ledger.updateTask(plan().id, { status: "done" });
+  ledger.reviewTasks([t.id]);
+  const weekly = ledger.createTask({ source: "adhoc", prompt: "周报", cwd: "/", objectKey: "weekly-report:2026-12-21" });
+  todo(t.id, "核验日志");
+  todo(weekly.id, `推进 Meegle 上 m-${ID} 的开发节点`);
+  const other = todo(weekly.id, "推进 m-24100013 的开发节点");
+  const thing = { storyId: ID, taskIds: [], todoIds: [] };
+  const d = ledger.createDecision({ taskId: t.id, question: "提测？", context: "", suggestion: null, replyTarget: null });
+  expect(() => finishThing(ledger, thing)).toThrow("先答完");
+  ledger.answerDecision(d.id, { action: "dismiss", text: null });
+  finishThing(ledger, thing);
+  expect(ledger.listTodos({ status: "open" }).map((x) => x.id)).toEqual([other.id]);
+  expect(ledger.stories()[ID]!.doneAt).toBeTruthy();
+  reopenStory(ledger, ID);
+  expect(ledger.listTodos({ status: "open" })).toHaveLength(3);
+});
+
+test("不挂需求的一件事确认完成：对话和待办一起收，撤回一起回来；在跑就拒绝", () => {
+  const a = ledger.createTask({ source: "adhoc", prompt: "整理报错", cwd: "/" });
+  const x = todo(a.id, "发给小周");
+  const later = todo(a.id, "明年再看", "2099-01-01T00:00:00.000Z");
+  ledger.updateTask(a.id, { status: "running" });
+  const thing = { storyId: null, taskIds: [a.id], todoIds: [x.id, later.id] };
+  expect(() => finishThing(ledger, thing)).toThrow("在跑");
+  ledger.updateTask(a.id, { status: "done", reviewedAt: null });
+  expect(finishThing(ledger, thing)).toEqual({ kept: 1 });
+  expect(ledger.getTask(a.id)!.reviewedAt).not.toBeNull();
+  expect(ledger.listTodos({ status: "open" }).map((t) => t.id)).toEqual([later.id]);
+  expect(ledger.reopenTask(a.id)).toMatchObject({ status: "done", reviewedAt: null });
+  expect(ledger.getTodo(x.id)!.status).toBe("open");
+});
+
+test("只点了待办的一件事：留下它的对话跟着完成，撤回时待办全回来", () => {
+  const a = ledger.createTask({ source: "adhoc", prompt: "开发", cwd: "/" });
+  const ids = [todo(a.id, "一").id, todo(a.id, "二").id];
+  ledger.updateTask(a.id, { status: "waiting_you" });
+  finishThing(ledger, { storyId: null, taskIds: [], todoIds: ids });
+  expect(ledger.getTask(a.id)!.status).toBe("done");
+  expect(ledger.reopenTask(a.id).status).toBe("waiting_you");
+  expect(ledger.listTodos({ status: "open" })).toHaveLength(2);
 });

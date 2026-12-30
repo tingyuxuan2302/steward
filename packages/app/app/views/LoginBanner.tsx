@@ -1,6 +1,6 @@
 import { Text, View, signal } from "nsh";
-import { Button } from "nsh/base";
 import { loginNeeded, type LoginNeeded } from "../store";
+import { ActionButton } from "./ActionButton";
 import { Icon } from "./Icon";
 import { runInTerminal } from "./TerminalView";
 
@@ -28,11 +28,11 @@ function LoginRow(props: { l: () => LoginNeeded }) {
   const busy = signal(false);
   const error = signal<string | null>(null);
   /** 在「终端」页开一个 shell 替你跑登录命令：浏览器授权、终端里的提示都在那边完成 */
-  const login = () => {
+  const login = async () => {
     if (busy()) return;
     busy.set(true);
     error.set(null);
-    runInTerminal(props.l().cmd)
+    await runInTerminal(props.l().cmd)
       .catch((e: unknown) =>
         error.set(`打开终端失败：${e instanceof Error ? e.message : String(e)}`),
       )
@@ -48,7 +48,7 @@ function LoginRow(props: { l: () => LoginNeeded }) {
         {props.l().name} 登录已失效
       </Text>
       <Text class="text-xs text-foreground">数据停在上次拉取的结果</Text>
-      <Button
+      <ActionButton
         testID={`login-banner-go-${props.l().key}`}
         disabled={busy()}
         onPress={login}
@@ -57,7 +57,7 @@ function LoginRow(props: { l: () => LoginNeeded }) {
         <Text class="text-xs text-primary-foreground">
           {busy() ? "正在打开…" : "去登录"}
         </Text>
-      </Button>
+      </ActionButton>
       <Text
         testID={`login-banner-cmd-${props.l().key}`}
         class="font-mono text-xs text-muted-foreground"

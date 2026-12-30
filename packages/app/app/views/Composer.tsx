@@ -58,7 +58,7 @@ export function Composer(props: { testID?: string; sendTestID?: string; class?: 
           placeholder="跟它说点什么 / 派个活…"
           class="flex-1 rounded-lg border border-input bg-background px-3 py-2 text-sm text-foreground"
         />
-        <SendButton testID={props.sendTestID ?? 'send'} disabled={!canSend()} busy={sending()} onPress={() => void submit(props.onSent)} />
+        <SendButton testID={props.sendTestID ?? 'send'} disabled={!canSend()} busy={sending()} onPress={() => submit(props.onSent)} />
       </View>
       <AttachmentList a={files} testID={`${id}-files`} />
       <If when={error()}>{(msg) => <Text class="text-xs text-destructive">派活失败：{msg()}</Text>}</If>

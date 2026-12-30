@@ -28,6 +28,9 @@ export const go = (r: Route) => {
   route.set(r)
 }
 
+/** 详情页正在看的对话落在哪个 worktree：从任务历史、搜索打开的旧对话不在全局 store 里，侧边栏靠它认出是哪一行 */
+export const viewedWorktree = signal<{ taskId: string; path: string } | null>(null)
+
 /** 刚新开的会话：进它的详情页时把光标放进输入框，接着就能打字；进页时取走，只生效一次 */
 let freshTask: string | null = null
 export const markFreshTask = (id: string) => {

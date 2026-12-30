@@ -1,6 +1,7 @@
 import { type JSX, Text, View, type ViewRef, effect, openUrl, signal } from 'nsh'
 import { Button, Terminal, type TerminalRef } from 'nsh/base'
 import { getApi } from '../boot'
+import { ActionButton } from './ActionButton'
 import { acquireTerminal } from '../terminal-cache'
 import { ansiFor, createContrastFilter } from '../terminal-contrast'
 import { type TerminalLink, createScrollTracker, linkAt } from '../terminal-links'
@@ -24,13 +25,13 @@ const TERM_REPLY = /^\x1b(?:\[[?>\d;$]*[cnRuyt]|[\]P])/
 /** 量字宽用的字数：多量几个，摊薄取整误差 */
 const RULER = '0'.repeat(50)
 
-/** 抽屉里终端的标题条：左边标题，右边操作和关闭 */
+/** 嵌在对话里的画面的标题条：左边标题，右边操作和收起 */
 export function TerminalBar(props: { onDismiss: () => void; children?: JSX.Element }) {
   return (
     <View class="h-10 flex-row items-center gap-2 border-b border-border px-3">
-      <Text class="flex-1 text-sm font-semibold text-foreground">终端画面</Text>
+      <Text class="flex-1 text-sm font-semibold text-foreground">Claude 的画面</Text>
       <View class="flex-row items-center">{props.children}</View>
-      <Button testID="terminal-drawer-close" accessibilityLabel="关闭终端画面" onPress={props.onDismiss} class="h-6 w-6 items-center justify-center rounded-md hover:bg-muted active:bg-muted">
+      <Button testID="chat-screen-close" accessibilityLabel="收起画面" onPress={props.onDismiss} class="h-6 w-6 items-center justify-center rounded-md hover:bg-muted active:bg-muted">
         <Icon name="x" size={12} strokeWidth={2.5} />
       </Button>
     </View>
@@ -122,9 +123,14 @@ export function TerminalPane(props: { id: string; kind?: 'claude' | 'shell'; run
     }
   }
 
+  /**
+   * 组件量出真实尺寸了没有。历史输出是按伪终端的尺寸画的，没布局前组件是 80×24，这时重放会错位；
+   * 而伪终端尺寸没变时 claude 不会重画，错位就一直留着。所以等量出尺寸再放。
+   */
+  let sized = false
   /** 按当前背景把攒下的原始输出整段重画 */
   const replay = () => {
-    if (!term) return
+    if (!term || !sized) return
     contrast.reset()
     term.reset()
     for (const d of session.history()) term.write(contrast.feed(d))
@@ -134,8 +140,8 @@ export function TerminalPane(props: { id: string; kind?: 'claude' | 'shell'; run
 
   effect(() => {
     const stop = session.listen((raw, reset) => {
-      // 终端还没挂上：输出已经在缓存里，挂上时一起画
-      if (!term) return
+      // 终端还没挂上、还没量出尺寸：输出已经在缓存里，到时一起画
+      if (!term || !sized) return
       if (reset) {
         contrast.reset()
         term.reset()
@@ -194,18 +200,18 @@ export function TerminalPane(props: { id: string; kind?: 'claude' | 'shell'; run
     session.input(report.repeat(Math.min(Math.abs(steps), 10)))
   }
   const reopening = signal(false)
-  const reopen = () => {
+  const reopen = async () => {
     if (reopening()) return
     reopening.set(true)
     error.set(null)
-    getApi()
+    await getApi()
       .reopenTerminal(props.id)
       .catch((e: unknown) => error.set(`打开失败：${e instanceof Error ? e.message : String(e)}`))
       .finally(() => reopening.set(false))
   }
-  const close = () => {
+  const close = async () => {
     error.set(null)
-    getApi()
+    await getApi()
       .closeTerminal(props.id)
       .catch((e: unknown) => error.set(`关闭失败：${e instanceof Error ? e.message : String(e)}`))
   }
@@ -216,9 +222,9 @@ export function TerminalPane(props: { id: string; kind?: 'claude' | 'shell'; run
         {(dismiss) => (
           <TerminalBar onDismiss={dismiss()}>
             <If when={!isShell && alive() && !props.running()}>
-              <Button testID="terminal-close" onPress={close} class="rounded-md bg-control px-2.5 py-1 active:opacity-70">
+              <ActionButton testID="terminal-close" onPress={close} class="rounded-md bg-control px-2.5 py-1 active:opacity-70">
                 <Text class="text-xs text-foreground">关掉终端</Text>
-              </Button>
+              </ActionButton>
             </If>
           </TerminalBar>
         )}
@@ -230,9 +236,9 @@ export function TerminalPane(props: { id: string; kind?: 'claude' | 'shell'; run
             终端已关闭：下面是留下的输出
           </Text>
           <If when={!isShell && !props.running()}>
-            <Button testID="terminal-reopen" disabled={reopening()} onPress={reopen} class="rounded-md bg-primary px-2.5 py-1 active:opacity-70 disabled:opacity-40">
+            <ActionButton testID="terminal-reopen" disabled={reopening()} onPress={reopen} class="rounded-md bg-primary px-2.5 py-1 active:opacity-70 disabled:opacity-40">
               <Text class="text-xs text-primary-foreground">{reopening() ? '正在打开…' : '接着这个会话聊'}</Text>
-            </Button>
+            </ActionButton>
           </If>
         </View>
       </If>
@@ -271,6 +277,10 @@ export function TerminalPane(props: { id: string; kind?: 'claude' | 'shell'; run
               size = { cols, rows }
               widths.add(cols)
               changed()
+              if (!sized) {
+                sized = true
+                replay()
+              }
               session.resize(cols, rows)
             }}
           />

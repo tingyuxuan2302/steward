@@ -8,6 +8,7 @@ import { getApi } from "../boot";
 import { STATUS_TEXT } from "../format";
 import { go } from "../nav";
 import { state, tasks, upsertTasks } from "../store";
+import { ActionButton } from "./ActionButton";
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const WEEK = ["日", "一", "二", "三", "四", "五", "六"];
@@ -106,16 +107,16 @@ export function WeeklyReportBar() {
               </Button>
             )}
           </If>
-          <Button
+          <ActionButton
             testID="weekly-report-start"
             disabled={starting() || active()}
-            onPress={() => void start()}
+            onPress={() => start()}
             class={`shrink-0 rounded-md bg-control px-2 py-0.5 active:opacity-70 disabled:opacity-50 ${active() ? "hidden" : ""}`}
           >
             <Text class="text-xs text-foreground">
               {starting() ? "正在派" : status() ? "重写" : "现在写"}
             </Text>
-          </Button>
+          </ActionButton>
         </View>
       )}
     </If>

@@ -140,13 +140,12 @@ test('configured write command patterns', () => {
   expect(classify('Bash', { command: 'lark-cli im chat list' }, opts).external).toBe(false)
 })
 
-// worktree 和分支由派活时定：agent 不能新开 / 移走 worktree，也不能切分支
+// worktree 和分支由派活时定：agent 可以新开 worktree，但不能移走 / 删除，也不能切分支
 test.each([
-  ['git worktree add ../wt-x -b x', 'worktree 由用户派活时指定，agent 不能新开、移动或删除 worktree'],
-  ['git -C /repo worktree add -b x /tmp/x origin/master', 'worktree 由用户派活时指定，agent 不能新开、移动或删除 worktree'],
-  ['cd /repo && git worktree remove --force ../wt', 'worktree 由用户派活时指定，agent 不能新开、移动或删除 worktree'],
-  ['git worktree move a b', 'worktree 由用户派活时指定，agent 不能新开、移动或删除 worktree'],
-  ['git worktree $OP x', 'worktree 由用户派活时指定，agent 不能新开、移动或删除 worktree'],
+  ['git worktree add ../wt-x -b x && git worktree remove ../wt', 'agent 可以用 git worktree add 新开 worktree，但不能移动、删除 worktree，也不能用 EnterWorktree / ExitWorktree 切换'],
+  ['cd /repo && git worktree remove --force ../wt', 'agent 可以用 git worktree add 新开 worktree，但不能移动、删除 worktree，也不能用 EnterWorktree / ExitWorktree 切换'],
+  ['git worktree move a b', 'agent 可以用 git worktree add 新开 worktree，但不能移动、删除 worktree，也不能用 EnterWorktree / ExitWorktree 切换'],
+  ['git worktree $OP x', 'agent 可以用 git worktree add 新开 worktree，但不能移动、删除 worktree，也不能用 EnterWorktree / ExitWorktree 切换'],
   ['git switch -c feat/z', '不能切换分支：任务的 worktree 和分支是派活时定好的'],
   ['git checkout -b feat/z origin/master', '不能切换分支：任务的 worktree 和分支是派活时定好的'],
   ['git checkout -qb feat/z', '不能切换分支：任务的 worktree 和分支是派活时定好的'],
@@ -160,6 +159,8 @@ test.each([
 test('worktree/branch: reading worktrees and restoring files are allowed', async () => {
   expect(await deny('git worktree list --porcelain')).toBeNull()
   expect(await deny('git worktree prune')).toBeNull()
+  expect(await deny('git worktree add ../wt-x -b x')).toBeNull()
+  expect(await deny('git -C /repo worktree add -b x /tmp/x origin/master')).toBeNull()
   expect(await deny('git checkout -- src/a.ts')).toBeNull()
   expect(await deny('git checkout HEAD~1 -- src/a.ts')).toBeNull()
   expect(await deny('git checkout .')).toBeNull()
@@ -171,20 +172,21 @@ test('worktree/branch: reading worktrees and restoring files are allowed', async
 test('worktree/branch: Claude Code worktree tools are refused', async () => {
   for (const tool of ['EnterWorktree', 'ExitWorktree']) {
     const d = await evaluate(tool, {}, ctx())
-    expect(d).toEqual({ allow: false, reason: 'worktree 由用户派活时指定，agent 不能新开、移动或删除 worktree' })
+    expect(d).toEqual({ allow: false, reason: 'agent 可以用 git worktree add 新开 worktree，但不能移动、删除 worktree，也不能用 EnterWorktree / ExitWorktree 切换' })
   }
 })
 
 // Slack 以你的身份发消息：终端里能问你就弹确认框，无人值守（SDK）一律拒，总开关关了也拒
 test('slack writes ask for confirmation only when the user can be asked', async () => {
-  // 插件发的消息带 Claude 署名：一律拒，让它换 send_slack_message
+  // 默认走插件（带「via Claude」标志）：弹确认框；无人值守、总开关关了都拒
   const plugin = await evaluate('mcp__plugin_slack_slack__slack_send_message', { channel_id: 'U1', message: 'hi' }, ctx({ canAsk: true }))
-  expect(plugin.allow).toBe(false)
-  expect(!plugin.allow && plugin.reason).toContain('mcp__agent__send_slack_message')
+  expect(plugin.allow && plugin.ask).toContain('确认后才会发出')
+  expect((await evaluate('mcp__plugin_slack_slack__slack_send_message', {}, ctx())).allow).toBe(false)
+  expect((await evaluate('mcp__plugin_slack_slack__slack_send_message', {}, ctx({ canAsk: true, paused: true }))).allow).toBe(false)
   const send = 'mcp__agent__send_slack_message'
   expect(await evaluate(send, { channel_id: 'U1', message: 'hi' }, ctx())).toEqual({ allow: false, reason: 'Slack 消息只能用 reply_slack 回到当前会话' })
   const asked = await evaluate(send, { channel_id: 'U1', message: 'hi' }, ctx({ canAsk: true }))
-  expect(asked.allow && asked.ask).toContain('确认后才会发出')
+  expect(asked.allow && asked.ask).toContain('不会带「via Claude」标志')
   expect((await evaluate(send, {}, ctx({ canAsk: true, paused: true }))).allow).toBe(false)
   // 只读的 Slack 工具不弹
   expect(await evaluate('mcp__plugin_slack_slack__slack_read_channel', {}, ctx({ canAsk: true }))).toEqual({ allow: true })
@@ -192,4 +194,51 @@ test('slack writes ask for confirmation only when the user can be asked', async 
   const cli = await evaluate('Bash', { command: 'slackctl message send D1 hi' }, ctx({ canAsk: true }))
   expect(cli.allow && cli.ask).toBeTruthy()
   expect(await deny('slackctl message send D1 hi && git push origin master', ctx({ canAsk: true }))).toBe('禁止推送到受保护分支 master')
+})
+
+// 推送参数里的变量：目标看得清、来源确认是非空的提交号才放行
+const TREE = 'C=$(git commit-tree $T -p origin/lane-crm -p HEAD -m "merge (x)")'
+const UNRESOLVED = '无法确定推送目标分支'
+const SOURCE = '推送来源的变量可能为空'
+const MASTER = '禁止推送到受保护分支 master'
+test.each([
+  [`${TREE} && echo $C && git diff --stat HEAD $C | tail -1 && git push origin $C:refs/heads/lane-crm 2>&1 | tail -2`, null],
+  [`${TREE} &&\ngit push origin $C:refs/heads/lane-crm`, null],
+  [`${TREE}\necho ok; git push origin "\${C:?}:refs/heads/lane-crm"`, null],
+  [`B=lane-crm; ${TREE} && git push origin $C:refs/heads/$B`, null],
+  ['C=$(git rev-parse --verify "$(cat f)^{commit}"); git push origin "${C:?}:feat/x"', null],
+  ['B=feat/x\ngit push origin HEAD:refs/heads/$B', null],
+  ['B=feat/x && git push origin $B', null],
+  // 来源可能为空：等于删除远端分支
+  [`${TREE}; git push origin $C:refs/heads/lane-crm`, SOURCE],
+  [`true || ${TREE} && git push origin $C:refs/heads/lane-crm`, SOURCE],
+  [`${TREE} || true && git push origin $C:refs/heads/lane-crm`, SOURCE],
+  [`${TREE} | cat && git push origin $C:refs/heads/lane-crm`, SOURCE],
+  ['C=$(git rev-parse HEAD > f) && git push origin $C:feat/x', SOURCE],
+  // 来源不能确认是提交号：可能以 + 开头
+  ['C=$(cat f) && git push origin "${C:?}:feat/x"', SOURCE],
+  ['C=+abc && git push origin $C:feat/x', SOURCE],
+  ['C=$(echo +abc git rev-parse HEAD) && git push origin $C:feat/x', SOURCE],
+  ['C=$(git rev-parse $X) && git push origin $C:feat/x', SOURCE],
+  ['git push origin $C:feat/x', SOURCE],
+  ['git push origin $(cat f):refs/heads/feat/x', SOURCE],
+  [`${TREE} && read C < f && git push origin $C:feat/x`, SOURCE],
+  // 受保护分支照拦，来源再可靠也一样
+  [`${TREE} && git push origin $C:refs/heads/master`, MASTER],
+  ['B=master; git push origin HEAD:$B', MASTER],
+  ['B=feat/x; [ -f a ] && B=master; git push origin HEAD:$B', MASTER],
+  ['A=mas; git push origin HEAD:${A}ter', MASTER],
+  // 目标看不清
+  ['git push origin HEAD:$B', UNRESOLVED],
+  ['B=feat/x; read B < f; git push origin HEAD:$B', UNRESOLVED],
+  ['for B in master; do git push origin HEAD:$B; done', UNRESOLVED],
+  ["B=feat/x; eval 'B=master'; git push origin HEAD:$B", UNRESOLVED],
+  ['B=feat/x git push origin HEAD:$B', UNRESOLVED],
+  ['B=master; bash -c "B=feat/x; git push origin HEAD:$B"', UNRESOLVED],
+  ['git push $R feat/x', UNRESOLVED],
+  ['git push $OPT origin feat/x', UNRESOLVED],
+])('push variables %s', async (cmd, reason) => {
+  const got = await deny(cmd)
+  if (reason === null) expect(got).toBeNull()
+  else expect(got).toContain(reason)
 })
