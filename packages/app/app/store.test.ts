@@ -21,6 +21,13 @@ test('activity keeps at most 500 items', () => {
   expect(activity().at(-1)!.id).toBe(6)
 })
 
+test('动作再多也不把别的流水挤掉', () => {
+  resetStore()
+  applyStream({ type: 'activity', item: { ...item(1), kind: 'task_done' } })
+  for (let i = 2; i <= 600; i++) applyStream({ type: 'activity', item: item(i) })
+  expect(activity().at(-1)!.id).toBe(1)
+})
+
 const now = () => new Date().toISOString()
 const act = (id: number, kind: ActivityItem['kind'], taskId: string | null, text: string): ActivityItem => ({ id, at: now(), kind, taskId, source: 'slack', text, link: null })
 const task = (id: string, status: Task['status'], o: Partial<Task> = {}): Task => ({
@@ -97,6 +104,13 @@ test('following shows one row per task: the latest instruction', () => {
   expect(followingDecisions().map((d) => d.id)).toEqual(['second'])
 })
 
+test('Meegle 评论派的任务和 Slack 消息一样算自动处理的，不算你开的对话', () => {
+  resetStore()
+  applyStream({ type: 'task', task: task('t1', 'running', { source: 'meegle' }) })
+  expect(slackWorking().map((t) => t.id)).toEqual(['t1'])
+  expect(runningChats()).toEqual([])
+})
+
 test('Slack 来的任务点了「确认开发」：算你交代的，进「它在做」，不再归到自动处理的 Slack 消息', () => {
   resetStore()
   applyStream({ type: 'task', task: task('t1', 'running', { source: 'slack' }) })
@@ -132,7 +146,7 @@ test('拉快照的过程中推来的卡片和任务比快照新：不被盖掉�
     state: async () => ({}), activity: async () => [], tasks: async () => [task('t', 'running')],
     decisions: async (s?: string) => (s === 'answered' ? [] : [card('answered-meanwhile', 'pending'), card('untouched', 'pending')]),
     todos: async () => [], calendar: async () => null, meegle: async () => null, sidebarTasks: async () => null,
-    branches: () => slow, openFailures: async () => [], unreviewedTasks: async () => [],
+    branches: () => slow, openFailures: async () => [], taskActivity: async () => [], unreviewedTasks: async () => [],
   } as unknown as Api
   const loading = loadSnapshot(api)
   applyStream({ type: 'decision', decision: card('new', 'pending') })
@@ -160,7 +174,8 @@ test('全局任务（不挂 worktree 和需求）和普通任务一样显示：�
 
 test('从侧边栏移除了的对话：做完的、在等的、卡片、待办都不列；还有别的对话留着、手动加的待办照常', () => {
   resetStore()
-  const gone = { dismissedAt: now() }
+  const removedAt = now()
+  const gone = { dismissedAt: removedAt }
   for (const t of [
     task('done-gone', 'done', { reviewedAt: null, ...gone }), task('done', 'done', { reviewedAt: null }),
     task('wait-gone', 'waiting_reply', gone), task('wait', 'waiting_reply'),
@@ -173,8 +188,10 @@ test('从侧边栏移除了的对话：做完的、在等的、卡片、待办�
   expect(openDecisions().map((d) => d.id)).toEqual(['ask'])
 
   const todo = (taskId: string | null, work: string | null, due: string | null = null) =>
-    ({ id: `${taskId}-${work}`, taskId, title: '看效果', detail: null, link: null, due, status: 'open', createdAt: now(), work: work ? { taskId: work, status: 'done' } : null }) as Todo
+    ({ id: `${taskId}-${work}`, taskId, title: '看效果', detail: null, link: null, due, status: 'open', createdAt: removedAt, work: work ? { taskId: work, status: 'done' } : null }) as Todo
   expect(isOrphanTodo(todo('done-gone', null))).toBe(true)
+  // 移除之后你又从回溯点进去标记的待办：照常列
+  expect(isOrphanTodo({ ...todo('done-gone', null), createdAt: '2999-01-01T00:00:00.000Z' })).toBe(false)
   expect(isOrphanTodo(todo('done-gone', 'wait-gone'))).toBe(true)
   expect(isOrphanTodo(todo('done-gone', 'done'))).toBe(false)
   expect(isOrphanTodo(todo('done', 'done-gone'))).toBe(false)
@@ -229,4 +246,27 @@ test('按你的指示在做的对话弹了确认框：只在「待你处理」�
   expect(confirmTasks().map((x) => x.id)).toEqual(['t1'])
   applyStream({ type: 'task', task: t })
   expect(followingDecisions().map((d) => d.id)).toEqual(['d1'])
+})
+
+test('定了提醒的待办和加它的那张卡片：到点前收起，到点都回来；之后新发的卡片、交给它在做的、会议不受影响', () => {
+  resetStore()
+  const card = { id: 'd', taskId: 't', question: '接口从哪拿？', status: 'pending', createdAt: '2026-12-30T07:00:00.000Z' } as unknown as Decision
+  const todo = (o: Partial<Todo> = {}) =>
+    ({ id: 'x', taskId: 't', title: '看接口', detail: null, link: null, due: null, status: 'open', work: null, createdAt: '2026-12-30T08:00:00.000Z', remindAt: '2999-01-08T02:00:00.000Z', remindedAt: null, ...o }) as unknown as Todo
+  applyStream({ type: 'task', task: task('t', 'waiting_decision') })
+  applyStream({ type: 'decision', decision: card })
+  applyStream({ type: 'todo', todo: todo() })
+  expect(openDecisions()).toEqual([])
+  expect(todayTodos()).toEqual([])
+  expect(laterTodos().map((t) => t.id)).toEqual(['x'])
+  applyStream({ type: 'decision', decision: { ...card, id: 'new', createdAt: '2026-12-30T09:00:00.000Z' } })
+  expect(openDecisions().map((d) => d.id)).toEqual(['new'])
+  applyStream({ type: 'todo', todo: todo({ work: { taskId: 'w', status: 'running' } as Todo['work'] }) })
+  expect(todayTodos().map((t) => t.id)).toEqual(['x'])
+  applyStream({ type: 'todo', todo: todo({ title: '参加需求评审会' }) })
+  expect(todayTodos().map((t) => t.id)).toEqual(['x'])
+  applyStream({ type: 'todo', todo: todo({ remindedAt: '2999-01-08T02:00:01.000Z' }) })
+  expect(openDecisions().map((d) => d.id).sort()).toEqual(['d', 'new'])
+  expect(todayTodos().map((t) => t.id)).toEqual(['x'])
+  expect(laterTodos()).toEqual([])
 })

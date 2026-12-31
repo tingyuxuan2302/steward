@@ -21,8 +21,8 @@ import {
 } from "../../protocol/src/index";
 import { hiddenRepos, unhideForNewTasks } from "./hiddenRepos";
 import { ApiError, type Api } from "./net/api";
-import { featureWorktreeOf, originOfTodo, storyIdOf } from "./todoGroups";
-import { workerOf } from "./things";
+import { featureWorktreeOf, isMeetingTodo, originOfTodo, storyIdOf } from "./todoGroups";
+import { isTodoRunning, workerOf } from "./things";
 import { awaitingReview, eventPhase, isToday, promptTitle, todayKey } from "./format";
 import { loginNotices, noticeFor, type Notice } from "./notify";
 
@@ -99,6 +99,8 @@ const looseTitle = (t: Task): string => {
   return `排期 · ${name}`;
 };
 
+/** 别人发来消息自动派的（Slack 消息、Meegle 评论），不是你开的对话 */
+const isIncoming = (t: Task) => t.source === "slack" || t.source === "meegle";
 const isBusy = (t: Task) => t.status === "queued" || t.status === "running";
 const byNewest = (a: Task, b: Task) => b.createdAt.localeCompare(a.createdAt);
 
@@ -296,9 +298,12 @@ export function mergeActivity(items: ActivityItem[]): void {
       return u;
     });
     if (byId.size === 0 && !changed) return list;
+    // 工具动作不在流水里展示，只用来触发详情刷新；和别的记录分开计数，免得把它们挤掉
+    let actions = 0;
+    let others = 0;
     return [...byId.values(), ...next]
       .sort((a, b) => b.id - a.id)
-      .slice(0, MAX_ACTIVITY);
+      .filter((a) => (a.kind === "action" ? ++actions : ++others) <= MAX_ACTIVITY);
   });
 }
 
@@ -460,6 +465,7 @@ async function pullSnapshot(api: Api, pushed: Pushed): Promise<void> {
     api.sidebarTasks().catch(() => null),
     api.branches().catch(() => null),
   ]);
+  const history = await api.taskActivity().catch(() => [] as ActivityItem[]);
   const failures = await api.openFailures().catch(() => [] as ActivityItem[]);
   // 做完了等你过目的（可能已不在侧边栏）；老版本 agentd 没有
   const unreviewed = await api.unreviewedTasks().catch(() => [] as Task[]);
@@ -513,7 +519,7 @@ async function pullSnapshot(api: Api, pushed: Pushed): Promise<void> {
         .map((t) => t.id),
     ),
   );
-  mergeActivity([...acts, ...failures]);
+  mergeActivity([...acts, ...history, ...failures]);
   const live = new Set(running.map((t) => t.id));
   const stale = [...tasks().values()].filter(
     (t) =>
@@ -564,17 +570,31 @@ export const WAIT_NUDGE_MS = 12 * 60 * 60_000;
 export const waitingSince = (t: Task) => t.finishedAt ?? t.createdAt;
 /** 从侧边栏移除了的对话：你不要了，它留下的事不再列进「待你处理」；又跑起来会自动放回来 */
 const isRemoved = (id: string) => !!tasks().get(id)?.dismissedAt;
-/** 要你回话的卡片，发卡的对话已移除的不算 */
+/**
+ * 定了提醒、还没到点的待办：到点之前不用你管，先收起来；到没到点以 agentd 记下的 remindedAt 为准。
+ * 交给它正在做的照常列进「它在做」，会议照常列进「今天的会议」
+ */
+export const isSnoozed = (t: Todo): boolean =>
+  !!t.remindAt && !t.remindedAt && !isTodoRunning(t) && !isMeetingTodo(t);
+/** 卡片发出来之后，你给它加了定时待办：到点前卡片跟着收起；之后同一个对话新发的卡片照常列 */
+const isSnoozedDecision = (d: Decision): boolean =>
+  todos().some(
+    (t) => t.taskId === d.taskId && t.createdAt >= d.createdAt && isSnoozed(t),
+  );
+/** 现在要你回话的卡片：发卡的对话已移除的、定了时间以后再说的不算 */
 export const openDecisions = () =>
-  decisions().filter((d) => !isRemoved(d.taskId));
+  decisions().filter((d) => !isRemoved(d.taskId) && !isSnoozedDecision(d));
 /**
  * 待办背后的对话（记下它的、替你做它的）都移除了：跟着不显示，搜索里还能找到。
- * 还有一个留着、或是你手动加的，照常显示
+ * 还有一个留着、或是你手动加的，照常显示；移除之后才记的（从回溯点进旧对话标记的待办）也照常
  */
 export const isOrphanTodo = (t: Todo): boolean => {
   const origin = originOfTodo(t, (id) => tasks().get(id));
+  const removedAt = origin ? tasks().get(origin)?.dismissedAt : null;
   return (
-    !!origin && isRemoved(origin) && (!t.work || isRemoved(t.work.taskId))
+    !!removedAt &&
+    t.createdAt <= removedAt &&
+    (!t.work || isRemoved(t.work.taskId))
   );
 };
 /**
@@ -596,7 +616,7 @@ export const confirmTasks = () =>
 /** 收到了、还在攒着没开始处理的 Slack 消息（老版本 agentd 没有） */
 export const slackInbox = () => state()?.slackInbox ?? [];
 /**
- * 正在处理的 Slack 消息：任务在排队或在跑就放进「待你处理」，不等跑完出了结果才出现。
+ * 正在处理的 Slack 消息和 Meegle 评论：任务在排队或在跑就放进「待你处理」，不等跑完出了结果才出现。
  * 弹了确认框的、你交代过指示正在继续的，已在各自分组里，不重复。
  */
 export const slackWorking = () => {
@@ -604,7 +624,7 @@ export const slackWorking = () => {
   return [...tasks().values()]
     .filter(
       (t) =>
-        t.source === "slack" &&
+        isIncoming(t) &&
         (t.status === "queued" || t.status === "running") &&
         !t.pendingConfirm &&
         !following.has(t.id),
@@ -619,7 +639,7 @@ export const runningChats = () => {
   const asking = new Set(decisions().map((d) => d.taskId));
   return busyTasks().filter(
     (t) =>
-      t.source !== "slack" &&
+      !isIncoming(t) &&
       !t.dismissedAt &&
       !t.pendingConfirm &&
       !asking.has(t.id),
@@ -691,7 +711,7 @@ export function sidebarGroups(): SidebarGroup[] {
     if (!w) {
       if (storyOf(t)) homeless.push(t);
       // 全局任务没有 worktree 可删：了结了就不占行，和还在出计划的需求一样
-      else if (t.source !== "slack" && (isBusy(t) || t.status.startsWith("waiting_") || awaitingReview(t)))
+      else if (!isIncoming(t) && (isBusy(t) || t.status.startsWith("waiting_") || awaitingReview(t)))
         loose.push(t);
       continue;
     }
@@ -881,10 +901,10 @@ const isHandedBack = (t: Todo): boolean =>
     return task?.status === "waiting_you" && !!featureWorktreeOf(task);
   });
 const isLater = (t: Todo) =>
-  !!t.due && t.due > todayKey() && !isHandedBack(t);
-/** 今天该做的待办：没定截止日、今天截止、已逾期，和活已经交回你手上的；其余以后才截止的先收起来 */
+  isSnoozed(t) || (!!t.due && t.due > todayKey() && !isHandedBack(t));
+/** 今天该做的待办：没定截止日、今天截止、已逾期，和活已经交回你手上的；其余以后才截止的、提醒没到点的先收起来 */
 export const todayTodos = () => todos().filter((t) => !isLater(t));
-/** 以后才截止的待办 */
+/** 以后才截止、或提醒还没到点的待办 */
 export const laterTodos = () =>
   todos().filter((t) => isLater(t) && !isOrphanTodo(t));
 

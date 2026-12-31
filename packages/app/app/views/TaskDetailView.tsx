@@ -5,12 +5,12 @@ import { getApi } from '../boot'
 import { ActionButton } from './ActionButton'
 import { canFinish, finishThings } from '../finishThing'
 import { thingOfTask, thingTitle } from './TodayView'
-import { needsCompact, promptTitle, reopenLabel, taskMeegle, taskStatusText } from '../format'
+import { formatRemind, needsCompact, promptTitle, reopenLabel, taskMeegle, taskStatusText } from '../format'
 import { backTo, go, markFreshTask, route, takeFreshTask, viewedWorktree } from '../nav'
 import { LinkText } from './LinkText'
 import { activity, branches, decisions, mainTaskOf, meegleItems, setStories, state, storyDoneAt, storyOf, storyTitle, taskMrUrl, tasks, terminals, trackSidebar, upsertTasks } from '../store'
 import { createTranscript } from '../transcript'
-import { DiffPane, GitPanel, GitPanelToggle, changesOf, watchChanges } from './ChangesView'
+import { DiffPane, GitPanel, changesOf, watchChanges } from './ChangesView'
 import { ChatView } from './ChatView'
 import { ShellPanes } from './ShellPanes'
 import { SkillSuggestList, createSkillSuggest } from './SkillSuggest'
@@ -20,8 +20,9 @@ import { createSubmitKey } from '../submitKey'
 import { closeDraft, draftModelOf, draftPaths, draftTextOf, openDraft, saveDraftModel, saveDraftText } from '../drafts'
 import { ModelSelect } from './ModelPicker'
 import { WorktreePicker, createWorktreeChoice, refreshWorktrees } from './WorktreePicker'
-import { WorktreeTabs, rememberViewed, shellsOf } from './WorktreeTabs'
+import { EmptyWorktreeTabs, WorktreeTabs, rememberViewed, shellsIn, shellsOf } from './WorktreeTabs'
 import { Icon } from './Icon'
+import { MarkTodo } from './MarkTodo'
 import { SendButton, Toolbar } from './Chrome'
 
 /** 任务在哪干：worktree（仓库、分支、路径，可在 Finder 打开）；没指定就显示目录。可以换个 worktree 接着干 */
@@ -179,17 +180,30 @@ export function WorktreePage(props: { path: string; onCancel: () => void }) {
   const picked = signal(false)
   const viewing = () => picked() && changes.selected() !== null
   watchChanges(() => changes, viewing)
+  /** 正在看的终端页签；它被关掉就回到新对话 */
+  const pickedShell = signal<string | null>(null)
+  const shells = computed(() => shellsIn(props.path))
+  const shell = () => (viewing() ? null : (shells().find((s) => s.id === pickedShell())?.id ?? null))
+  const show = (id: string | null) => {
+    picked.set(false)
+    pickedShell.set(id)
+  }
+  // 从侧边栏、搜索又点到这个 worktree：看的是新对话，不停在终端、diff 上
+  effect(() => {
+    const r = route()
+    if (r.name === 'worktree' && r.path === props.path) untracked(() => show(null))
+  })
   return (
     <View class="flex-1 flex-row">
       <View selectable class="flex-1">
-        <Toolbar>
-          <View class="flex-1" />
-          <GitPanelToggle path={props.path} />
-        </Toolbar>
+        <EmptyWorktreeTabs path={props.path} drafting={!viewing() && !shell()} onDraftSelect={() => show(null)} shell={shell()} onShellSelect={show} />
         <If when={viewing()}>
           <DiffPane c={changes} onClose={changes.close} />
         </If>
-        <View class={`flex-1 ${viewing() ? 'hidden' : ''}`}>
+        <View class={`flex-1 ${shell() ? '' : 'hidden'}`}>
+          <ShellPanes sessions={shells} current={shell} />
+        </View>
+        <View class={`flex-1 ${viewing() || shell() ? 'hidden' : ''}`}>
           <NewChat path={props.path} onCancel={props.onCancel} />
         </View>
       </View>
@@ -417,10 +431,12 @@ export function TaskDetailView(props: { id: string }) {
 
   /** 确认整件事完成 */
   const reviewing = signal(false)
-  // 标题下那排链接和按钮：一个都没有时整排收起，不留空隙
-  const hasHeaderActions = () => {
-    const t = task()
-    return !!t && (meegle().length > 0 || !!storyDone() || finishable() || !!thing() || reopenable() || retryable())
+  const markingTodo = signal(false)
+  /** 刚标记好的提示；定了提醒的到点才进今日页，写明什么时候 */
+  const todoMarked = signal<string | null>(null)
+  const toggleMarkTodo = () => {
+    todoMarked.set(null)
+    markingTodo.set(!markingTodo())
   }
   const review = async () => {
     const x = thing()
@@ -459,7 +475,7 @@ export function TaskDetailView(props: { id: string }) {
             {(t) => (
               <View class="gap-2">
                 <LinkText testID="task-title" class="text-lg font-semibold text-foreground line-clamp-2" text={() => meegleTitle() ?? promptTitle(t().prompt)} mrUrl={taskMrUrl(props.id)} />
-                <View class={`flex-row flex-wrap items-center gap-x-3 gap-y-1.5 ${hasHeaderActions() ? '' : 'hidden'}`}>
+                <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1.5">
                   <Each of={meegle()} key={(m) => m.id}>
                     {(m) => (
                       <Button testID={`task-meegle-${m().kind}`} onPress={() => void openUrl(m().url)} class="flex-row items-center gap-1 rounded-md bg-control px-2 py-0.5 active:opacity-70">
@@ -496,7 +512,24 @@ export function TaskDetailView(props: { id: string }) {
                       <Text class="text-xs text-foreground">重新运行</Text>
                     </ActionButton>
                   </If>
+                  <Button testID="mark-todo" onPress={toggleMarkTodo} class={`rounded-md px-2 py-0.5 active:opacity-70 ${markingTodo() ? 'bg-primary/15' : 'bg-control'}`}>
+                    <Text class="text-xs text-foreground">标记待办</Text>
+                  </Button>
+                  <If when={todoMarked()}>
+                    {(text) => <Text testID="mark-todo-done" class="text-xs text-success-text">{text()}</Text>}
+                  </If>
                 </View>
+                <If when={markingTodo()}>
+                  <MarkTodo
+                    taskId={props.id}
+                    title={meegleTitle() ?? promptTitle(t().prompt)}
+                    onCancel={() => markingTodo.set(false)}
+                    onDone={(at) => {
+                      markingTodo.set(false)
+                      todoMarked.set(at ? `已加待办，${formatRemind(at).text} 提醒你` : '已加入今日待办')
+                    }}
+                  />
+                </If>
                 <If when={cancelError()}>{(e) => <Text class="text-xs text-destructive">{e()}</Text>}</If>
                 <WorkspaceBar t={t} />
               </View>
@@ -505,7 +538,7 @@ export function TaskDetailView(props: { id: string }) {
         </View>
         {/* 对话一直挂着，切走只是藏起来：回来是原样，不重建不重拉 */}
         <View class={`flex-1 px-5 pt-3 pb-3 ${covered() ? 'hidden' : ''}`}>
-          <ChatView task={task} statusText={statusText} taskId={props.id} tr={tr} running={running} undelivered={() => (running() || task()?.status === 'queued' || task()?.status === 'failed' ? (task()?.resumePrompt ?? null) : null)} compacting={() => task()?.status === 'queued' && (task()?.queuedFor ? task()?.queuedFor === 'compacting' : needsCompact(task()?.model, task()?.contextTokens))} alive={alive} pending={() => task()?.pendingConfirm ?? null} dialog={() => task()?.terminalDialog ?? null} background={() => task()?.waitingBackground ?? null} awaiting={() => decisions().some((d) => d.taskId === props.id)} visible={() => !covered()} autoFocus={fresh} />
+          <ChatView task={task} statusText={statusText} taskId={props.id} tr={tr} running={running} undelivered={() => (running() || task()?.status === 'queued' || task()?.status === 'failed' || task()?.status === 'cancelled' ? (task()?.resumePrompt ?? null) : null)} compacting={() => task()?.status === 'queued' && (task()?.queuedFor ? task()?.queuedFor === 'compacting' : needsCompact(task()?.model, task()?.contextTokens))} alive={alive} pending={() => task()?.pendingConfirm ?? null} dialog={() => task()?.terminalDialog ?? null} background={() => task()?.waitingBackground ?? null} awaiting={() => decisions().some((d) => d.taskId === props.id)} visible={() => !covered()} autoFocus={fresh} />
         </View>
       </View>
       <Each of={changes() ? [changes()!] : []} key={(c) => c.path}>

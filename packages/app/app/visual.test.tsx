@@ -351,6 +351,9 @@ test('dev decision blocked light', async () => {
   await app.press('id:decision-open-d4-0-opt-2')
   await app.type('id:decision-hold-d4', '先看下老仓同类页面')
   await shot(app, '../../.superpowers/shot-decision-blocked.png')
+  await app.press('id:decision-remind-toggle-d4')
+  await app.waitFor('id:decision-remind-d4')
+  await shot(app, '../../.superpowers/shot-decision-blocked-remind.png')
 })
 
 test('decision timed todo light', async () => {
@@ -379,6 +382,7 @@ test('todo remind light', async () => {
     { id: 'td9', taskId: null, source: null, from: null, title: '找阿哲确认周末上线结果', detail: null, link: null, due: null, remindAt: now.toISOString(), remindedAt: now.toISOString(), replyTarget: null, status: 'open', createdAt: now.toISOString(), doneAt: null, work: null },
   ]
   const app = await open('../AppHarness.tsx', { network: { ...network, [`GET ${B}/todos*`]: { body: todos } }, width: 1200, height: 800 })
+  await app.press('id:today-later')
   await app.press('id:todo-td8')
   await app.waitFor('id:todo-remind-at-td8')
   await shot(app, '../../.superpowers/shot-todo-remind.png')

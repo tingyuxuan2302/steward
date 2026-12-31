@@ -47,6 +47,7 @@ const fakeGitlab = (s: {
   const calls: string[] = [];
   const glab = async (args: string[]) => {
     const path = args[1];
+    expect(args.slice(2)).toEqual(["--hostname", "gitlab.example.com"]);
     calls.push(path);
     let m = /merge_requests\/(\d+)\/changes$/.exec(path);
     if (m)

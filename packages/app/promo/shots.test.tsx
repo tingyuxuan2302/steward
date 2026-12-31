@@ -270,6 +270,6 @@ test('08 流水', async () => {
   const app = await start()
   await app.press('id:nav-history')
   await app.press('id:history-mode-activity')
-  await app.waitFor('id:activity-17')
+  await app.waitFor('id:activity-16')
   await shot(app, '08-activity')
 })

@@ -50,7 +50,7 @@ test("dev server 这类常驻服务不算在跑", () => {
   expect(pendingBackground(j(...lines)).map((b) => b.id)).toEqual(["bbuild", "bnshtest"]);
 });
 
-test("你中途插话，之前发起的监控照样算在跑；挂了 2 小时以上的不再等；后台回来的通知不算你发话", () => {
+test("你中途插话，之前发起的监控照样算在跑；挂了 2 小时以上的标成 stale；后台回来的通知不算你发话", () => {
   const before = launch("t1", { command: "watch pipeline" }, "Command running in background with ID: bold.");
   const prompt = { type: "user", message: { role: "user", content: "报表模块改到了吗" } };
   const after = launch("t2", { command: "watch pipeline 2" }, "Command running in background with ID: bnew.");
@@ -59,7 +59,8 @@ test("你中途插话，之前发起的监控照样算在跑；挂了 2 小时�
   const t0 = Date.parse(at);
   const dated = before.map((x) => ({ ...x, timestamp: at }));
   expect(pendingBackground(j(...dated, prompt), t0 + 30 * 60_000).map((b) => b.id)).toEqual(["bold"]);
-  expect(pendingBackground(j(...dated, prompt), t0 + 121 * 60_000)).toEqual([]);
+  expect(pendingBackground(j(...dated, prompt), t0 + 121 * 60_000)).toEqual([{ id: "bold", label: null, stale: true }]);
+  expect(pendingBackground(j(...dated, prompt, notify("bold", "completed")), t0 + 121 * 60_000)).toEqual([]);
   // 你没插过话就一直等
   expect(pendingBackground(j(...dated), t0 + 121 * 60_000).map((b) => b.id)).toEqual(["bold"]);
   // 会话压缩的摘要不算你发话

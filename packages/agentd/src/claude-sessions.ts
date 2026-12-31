@@ -95,7 +95,13 @@ function readInfo(
     for (const o of lines(head, size > HEAD)) {
       if (!cwd && typeof o.cwd === "string" && o.isSidechain !== true)
         cwd = o.cwd;
-      if (!firstPrompt && keepLine(o) && o.type === "user" && o.isMeta !== true)
+      if (
+        !firstPrompt &&
+        keepLine(o) &&
+        o.type === "user" &&
+        o.isMeta !== true &&
+        o.isCompactSummary !== true
+      )
         firstPrompt = promptText(o);
       if (cwd && firstPrompt) break;
     }

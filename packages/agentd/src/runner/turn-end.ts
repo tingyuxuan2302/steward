@@ -1,5 +1,5 @@
 // 一轮跑完时任务记成什么：有待你决定的 → 待你决定；还有后台活没回来 → 仍在执行中；agent 声明了在等别人回话 → 等待回复；
-// 留了要你本人跟进的事（待办）→ 待你跟进，你勾掉或手动标记才算完；否则做完了。SDK runner 与终端 runner 共用。
+// 留了要你本人跟进的事（待办）→ 待你跟进，你勾掉或手动标记才算完；否则做完了（后台活挂太久、说不准完没完的，一律进「待你处理」由你确认）。SDK runner 与终端 runner 共用。
 import type { Decision, Task } from "@personal-agent/protocol";
 import type { Ledger } from "../ledger/ledger.js";
 import type { PendingBackground } from "./background.js";
@@ -13,10 +13,12 @@ export function firstLine(text: string): string {
   return line.trim().slice(0, 120);
 }
 
-/** 你在 Slack 亲自回了、卡片随之收掉时，任务的总结 */
-export function repliedSummary(d: Pick<Decision, "question" | "answer">): string {
+/** 你在 Slack / Meegle 亲自回了、卡片随之收掉时，任务的总结 */
+export function repliedSummary(
+  d: Pick<Decision, "question" | "answer" | "commentTarget">,
+): string {
   const said = d.answer?.text?.trim().replace(/\s+/g, " ").slice(0, 60);
-  return `你已在 Slack 亲自回复${said ? `「${said}」` : ""}，它准备的回复没发：${d.question}`;
+  return `你已在 ${d.commentTarget ? "Meegle" : "Slack"} 亲自回复${said ? `「${said}」` : ""}，它准备的回复没发：${d.question}`;
 }
 
 /** 这一轮里因为你亲自回复而收掉的卡片，最近一条；没有返回 null */
@@ -33,9 +35,9 @@ function repliedThisTurn(ledger: Ledger, taskId: string): Decision | null {
   );
 }
 
-/** 做完不用你过目的任务：Slack 消息、「AI 排期」（结果已写进 Meegle，没排上的仍留在漏排期列表里） */
+/** 做完不用你过目的任务：Slack 消息、Meegle 评论（要你管的都发了卡片或待办）、「AI 排期」（结果已写进 Meegle，没排上的仍留在漏排期列表里） */
 function skipsReview(t: Task | null | undefined): boolean {
-  return t?.source === "slack" || isMeegleScheduleKey(t?.objectKey);
+  return t?.source === "slack" || t?.source === "meegle" || isMeegleScheduleKey(t?.objectKey);
 }
 
 export function endTurn(
@@ -57,13 +59,14 @@ export function endTurn(
       summary: `待你决定：${pending[0].question}`,
       ...extra,
     });
-  if (background.length) {
-    const what = background.map((b) => b.label).find(Boolean);
-    const label = `${what ?? "后台活"}${background.length > 1 ? ` 等 ${background.length} 项` : ""}`;
+  const out = background.filter((b) => !b.stale);
+  if (out.length) {
+    const what = out.map((b) => b.label).find(Boolean);
+    const label = `${what ?? "后台活"}${out.length > 1 ? ` 等 ${out.length} 项` : ""}`;
     return ledger.updateTask(taskId, {
       status: "running",
       waitingBackground: label,
-      summary: `后台在跑${what ? `：${what}` : ""}${background.length > 1 ? ` 等 ${background.length} 项` : ""}，跑完会接着做`,
+      summary: `后台在跑${what ? `：${what}` : ""}${out.length > 1 ? ` 等 ${out.length} 项` : ""}，跑完会接着做`,
       result: result || null,
       finishedAt: null,
       ...extra,
@@ -90,17 +93,23 @@ export function endTurn(
     });
   // 它还在查的时候你已经在 Slack 亲自回了、卡片被收掉：它的最终回复还在说「卡片里…」，总结按实际情况写
   const replied = repliedThisTurn(ledger, taskId);
+  // 走到这里还有后台活，都是挂了太久的
+  const stale = background.length > 0;
+  const staleWhat = background.map((b) => b.label).find(Boolean);
   return ledger.updateTask(taskId, {
     status: "done",
-    summary: replied
+    summary: stale
+      ? `后台活已跑 2 小时以上，可能还没完${staleWhat ? `：${staleWhat}` : ""}`
+      : replied
       ? repliedSummary(replied)
       : interrupted
         ? "你打断了这一轮"
         : firstLine(result) || "已完成",
     result: result || null,
     finishedAt: now(),
-    // 做完先进「待你处理」，你看过点确认才算「已完成」；Slack 消息、「AI 排期」处理完不用你过目，直接算看过
-    reviewedAt: skipsReview(ledger.getTask(taskId)) ? now() : null,
+    // 做完先进「待你处理」，你看过点确认才算「已完成」；Slack 消息、「AI 排期」处理完不用你过目，直接算看过；
+    // 后台活说不准完没完的例外，来源是什么都要你确认
+    reviewedAt: !stale && skipsReview(ledger.getTask(taskId)) ? now() : null,
     ...extra,
   });
 }

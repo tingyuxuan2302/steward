@@ -99,6 +99,18 @@ CREATE TABLE IF NOT EXISTS approval_waits (
   at TEXT NOT NULL,
   PRIMARY KEY (task_id, business, key)
 );
+-- 任务提的 MR：盯合入和 deploys 里各环境的部署，有进展就续这个任务。
+-- deploys / apps / item_ids / reported（已经告诉过它的失败和已部署环境）都是 JSON
+CREATE TABLE IF NOT EXISTS mr_waits (
+  task_id TEXT NOT NULL,
+  url TEXT NOT NULL,
+  deploys TEXT NOT NULL,
+  apps TEXT NOT NULL,
+  item_ids TEXT NOT NULL,
+  reported TEXT NOT NULL DEFAULT '[]',
+  at TEXT NOT NULL,
+  PRIMARY KEY (task_id, url)
+);
 -- 见过的 Meegle 需求：名字，和你点「需求完成」的时间。undo 是完成之前各任务、待办的快照（JSON），撤回时照着恢复
 CREATE TABLE IF NOT EXISTS stories (
   id TEXT PRIMARY KEY,
@@ -176,6 +188,9 @@ export const MIGRATIONS: [string, string, string][] = [
   ['tasks', 'full_env', 'INTEGER NOT NULL DEFAULT 0'],
   /** 需求页里另开的附属对话：1 为附属 */
   ['tasks', 'side', 'INTEGER NOT NULL DEFAULT 0'],
+  /** Meegle 评论来的：回复发到哪个工作项、@ 谁（JSON） */
+  ['tasks', 'comment_target', 'TEXT'],
+  ['decisions', 'comment_target', 'TEXT'],
 ]
 
 export const INDEXES = `

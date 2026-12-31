@@ -1,4 +1,6 @@
 // 学到的东西怎么交给任务：规矩整条写进系统提示；答过的问题只列标题，要用时 agent 调 recall_answer 取原答案。
+import { sourceReplyRules } from "../slack/plugin.js";
+import { replyTargetOf } from "../slack/reply-target.js";
 import type { Learned, Task } from "@personal-agent/protocol";
 import type { Ledger } from "../ledger/ledger.js";
 import { UNATTENDED_RULES, workspaceRules } from "../runner/prompt.js";
@@ -54,10 +56,20 @@ export function learnedPrompt(
 /** 每个任务的附加系统提示：无人值守规则 + 工作区 + 学到的东西。两种 runner 共用 */
 export function systemRules(
   ledger: Ledger,
-  task: Pick<Task, "source" | "workspace">,
+  task: Pick<Task, "source" | "workspace"> &
+    Partial<Pick<Task, "trigger" | "replyTarget">>,
+  /** 装了 Slack 插件：回来源会话走插件 */
+  slackPlugin = false,
 ): string {
+  const source = slackPlugin
+    ? replyTargetOf({
+        trigger: task.trigger ?? null,
+        replyTarget: task.replyTarget ?? null,
+      })
+    : null;
   return [
     UNATTENDED_RULES,
+    source ? sourceReplyRules(source) : "",
     task.workspace ? workspaceRules(task.workspace) : "",
     learnedPrompt(ledger, task),
   ]

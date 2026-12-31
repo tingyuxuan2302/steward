@@ -3,6 +3,7 @@ import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import { approvalLinkHint, approvalObjects } from "../approval/settings.js";
 import { recallAnswer } from "../learning/learner.js";
+import { replyMeegleComment } from "../meegle/reply.js";
 import {
   addTodo,
   completeTodo,
@@ -14,6 +15,7 @@ import {
   useWorktree,
   waitForApproval,
   waitForReply,
+  watchMr,
   type AgentToolContext,
 } from "./tools.js";
 
@@ -35,7 +37,7 @@ export function agentToolServer(ctx: AgentToolContext) {
     tools: [
       tool(
         "reply_slack",
-        "在本任务的 Slack 会话里以用户身份回复：Slack 触发的任务回到触发消息（私信直接回，频道里回在线程中），派活时绑定了 Slack 消息的回到那条消息的线程。也用它向提问的人反问。只能发到这个会话；没有会话时会报错。Slack 触发的任务里，如果用户本人已经在那条消息之后亲自回复了，就不会发出，并告诉你不要再回。",
+        "没装 Slack 插件时用；系统提示里有「回本任务的 Slack 来源会话」一节就按那一节用插件发。在本任务的 Slack 会话里以用户身份回复：Slack 触发的任务回到触发消息（私信直接回，频道里回在线程中），派活时绑定了 Slack 消息的回到那条消息的线程。也用它向提问的人反问。只能发到这个会话；没有会话时会报错。Slack 触发的任务里，如果用户本人已经在那条消息之后亲自回复了，就不会发出，并告诉你不要再回。",
         {
           text: z
             .string()
@@ -44,9 +46,42 @@ export function agentToolServer(ctx: AgentToolContext) {
         },
         async (args) => replySlack(ctx, args).then(text, fail),
       ),
+      // 只有 Meegle 评论触发的任务才有
+      ...(ctx.ledger.getTask(ctx.task.id)?.commentTarget
+        ? [
+            tool(
+              "reply_meegle_comment",
+              "以用户身份直接回复触发本任务的 Meegle 评论，不经用户确认。只用于：对方问的是代码里能查到的事实，而且你在代码里明确查到了答案。推断的、线上环境和数据的、排期、承诺、是不是缺陷、修不修，一律用 request_decision。开头自动 @ 找用户的人；用户已经亲自回过、或这批评论已经回过一条时不会发。",
+              {
+                text: z
+                  .string()
+                  .min(1)
+                  .describe("回复正文，先说结论，口语、简短；不要写 @"),
+                evidence: z
+                  .array(
+                    z.object({
+                      file: z.string().min(1).describe("代码文件的绝对路径"),
+                      ref: z
+                        .string()
+                        .optional()
+                        .describe("看的是哪个分支，如 origin/master；看的是磁盘上的文件就不填"),
+                      quote: z
+                        .string()
+                        .min(1)
+                        .describe("从这个文件原样抄的、能证明结论的代码，要连续，不要省略"),
+                    }),
+                  )
+                  .min(1)
+                  .max(5)
+                  .describe("代码依据，逐条核对原文，对不上不会发"),
+              },
+              async (args) => replyMeegleComment(ctx, args).then(text, fail),
+            ),
+          ]
+        : []),
       tool(
         "send_slack_message",
-        "以用户本人身份在 Slack 发消息：私信别人（channel_id 填对方用户 ID 或私信频道 ID）、发到某个频道、或回到某个线程（带 thread_ts）。这是备用：对外发 Slack 消息默认用 Slack 插件的 slack_send_message（会带「via Claude」标志），只有插件不可用时才用它。回本任务来源会话用 reply_slack。发私信后对方回了会自动接着这个会话叫你继续。",
+        "以用户本人身份在 Slack 发消息：私信别人（channel_id 填对方用户 ID 或私信频道 ID）、发到某个频道、或回到某个线程（带 thread_ts）。这是备用：对外发 Slack 消息默认用 Slack 插件的 slack_send_message，会话里没有这个工具时才用它。回本任务来源会话不要用它。发私信后对方回了会自动接着这个会话叫你继续。",
         {
           channel_id: z
             .string()
@@ -140,6 +175,42 @@ export function agentToolServer(ctx: AgentToolContext) {
             ),
         },
         async (args) => waitForApproval(ctx, args).then(text, fail),
+      ),
+      tool(
+        "watch_mr",
+        "提了 GitLab MR（任何仓库、任何目标分支）后立刻调用，一个 MR 登记一次。agentd 每 2 分钟查一次：MR 流水线、合入、合入后的流水线、各环境的部署。部署成功后接着这个会话叫你去 Meegle 推进状态、写评论；失败或被关闭也会叫你。调用后可以继续本轮。",
+        {
+          url: z.string().min(1).describe("MR 链接"),
+          deploys: z
+            .array(
+              z.object({
+                env: z
+                  .string()
+                  .regex(/^(release|saas|tor|nightly|sit|canary)\d*$/)
+                  .describe("环境，和部署分支 / 标签的前缀一致，例如 release、saas、sit、canary3"),
+                regions: z
+                  .array(z.enum(["hk", "us", "sg", "jp"]))
+                  .min(1)
+                  .describe("这个环境要发的地区，按用户说的或需求判断，只发美国就只填 us；不分地区的填 hk"),
+              }),
+            )
+            .max(6)
+            .describe(
+              "合入后代码会部署到哪些环境。目标分支是 release / saas / sit / canary 就填它自己；合进主分支的，填这个仓库主分支接下来会发的环境（例如先 sit 再 release，都填）；合进集成分支的填它的验收环境。合进别的功能分支、不会触发部署的填空数组，合入就算完",
+            ),
+          apps: z
+            .array(z.string().min(1))
+            .max(20)
+            .describe(
+              "受影响、需要部署的应用名，和部署 job 名里的一致，例如 shop、shop-next、admin；只改了共享包就填受影响的应用。仓库不分应用时填空数组",
+            ),
+          item_ids: z
+            .array(z.string().regex(/^\d{6,}$/))
+            .max(20)
+            .optional()
+            .describe("这个 MR 对应的 Meegle 需求 / 缺陷号，有几个填几个；不传就按当前分支 / 会话认"),
+        },
+        async (args) => watchMr(ctx, args).then(text, fail),
       ),
       tool(
         "add_todo",

@@ -199,17 +199,114 @@ function TabItem(props: {
   );
 }
 
-/** 这条任务的页签栏上该有的终端：在它的 worktree 里开的都算（不管从哪条对话开的），没有 worktree 就只算它自己的 */
+const byCreated = (a: TerminalSession, b: TerminalSession) => a.createdAt.localeCompare(b.createdAt);
+
+/** 在这个 worktree 里开的终端，不管从哪条对话开的；还没有对话时开的不挂任务，也按目录算进来 */
+export const shellsIn = (path: string): TerminalSession[] =>
+  [...terminalSessions().values()].filter((s) => s.kind === "shell" && s.cwd === path).sort(byCreated);
+
+/** 拉这个 worktree 的终端。terminalsIn 只给挂着任务的，不挂任务的在全局那份里 */
+function loadShellsIn(path: string) {
+  void getApi().terminalsIn(path).then(upsertTerminalSessions).catch(() => {});
+  void getApi().terminals(null).then(upsertTerminalSessions).catch(() => {});
+}
+
+/** 页签栏末尾的「＋」：弹菜单不算在等，选了「新终端」才由 loading 转圈 */
+function AddTabButton(props: { loading: boolean; onPress: () => void }) {
+  return (
+    <ActionButton icon
+      testID="wt-tab-new"
+      accessibilityLabel="新开对话或终端"
+      loading={props.loading}
+      onPress={async () => props.onPress()}
+      tooltip={
+        <Tooltip class="rounded-md border border-border bg-popover px-2 py-1 shadow-md">
+          <Text class="text-xs text-popover-foreground">新开对话或终端</Text>
+        </Tooltip>
+      }
+      class="items-center justify-center rounded-md px-2.5 py-1.5 hover:bg-muted"
+    >
+      <Icon name="plus" size={14} />
+    </ActionButton>
+  );
+}
+
+/** 还没有对话的 worktree 的页签栏：一个「新对话」，加上在这里开的终端 */
+export function EmptyWorktreeTabs(props: {
+  path: string;
+  /** 正在看新对话（没在看终端、diff） */
+  drafting: boolean;
+  onDraftSelect: () => void;
+  shell: string | null;
+  onShellSelect: (id: string) => void;
+}) {
+  const error = signal<string | null>(null);
+  const adding = signal(false);
+  effect(() => {
+    const p = props.path;
+    untracked(() => loadShellsIn(p));
+  });
+  const addShell = () => {
+    if (adding()) return;
+    adding.set(true);
+    error.set(null);
+    openShell({ taskId: null, cwd: props.path })
+      .then((id) => props.onShellSelect(id))
+      .catch((e: Error) => error.set(e.message))
+      .finally(() => adding.set(false));
+  };
+  const closeShell = async (id: string) => {
+    error.set(null);
+    await removeShell(id).catch((e: Error) => error.set(e.message));
+  };
+  return (
+    <View testID="wt-tabs" class="gap-1">
+      <Toolbar>
+        <Scroll horizontal class="-mx-2 flex-1">
+          <View class="flex-row items-center gap-1">
+            <Button
+              testID="wt-tab-draft"
+              accessibilityLabel="新对话"
+              selected={props.drafting}
+              onPress={() => props.onDraftSelect()}
+              class={`flex-row items-center rounded-md px-3 py-1.5 ${props.drafting ? "bg-control" : "hover:bg-muted"}`}
+            >
+              <Text class={`text-xs ${props.drafting ? "font-semibold text-foreground" : "text-muted-foreground"}`}>新对话</Text>
+            </Button>
+            <Each of={shellsIn(props.path)} key={(s) => s.id}>
+              {(s) => (
+                <ShellTab
+                  s={s}
+                  testID="wt-shell-"
+                  closeTestID="wt-shell-close-"
+                  active={props.shell === s().id}
+                  onSelect={() => props.onShellSelect(s().id)}
+                  onClose={() => closeShell(s().id)}
+                />
+              )}
+            </Each>
+            <AddTabButton loading={adding()} onPress={() => void Menu.popup([{ label: "新终端", onSelect: addShell }])} />
+          </View>
+        </Scroll>
+        <GitPanelToggle path={props.path} />
+      </Toolbar>
+      <If when={error()}>
+        {(e) => <Text class="px-5 text-xs text-destructive">{e()}</Text>}
+      </If>
+    </View>
+  );
+}
+
+/** 这条任务的页签栏上该有的终端：在它的 worktree 里开的都算，没有 worktree 就只算它自己的 */
 export function shellsOf(t: Task): TerminalSession[] {
   const path = t.workspace?.path;
   return [...terminalSessions().values()]
     .filter(
       (s) =>
         s.kind === "shell" &&
-        s.taskId !== null &&
         (s.taskId === t.id || (!!path && s.cwd === path)),
     )
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    .sort(byCreated);
 }
 
 /**
@@ -281,7 +378,7 @@ export function WorktreeTabs(props: {
     const p = path();
     untracked(() => {
       void getApi().terminals(id).then(upsertTerminalSessions).catch(() => {});
-      if (p) void getApi().terminalsIn(p).then(upsertTerminalSessions).catch(() => {});
+      if (p) loadShellsIn(p);
     });
   });
   const adding = signal(false);
@@ -429,21 +526,7 @@ export function WorktreeTabs(props: {
                 </View>
               </View>
             </If>
-            <ActionButton icon
-              testID="wt-tab-new"
-              accessibilityLabel="新开对话或终端"
-              loading={adding()}
-              // 弹菜单不算在等；选了「新终端」才由 loading 转圈
-              onPress={async () => add()}
-              tooltip={
-                <Tooltip class="rounded-md border border-border bg-popover px-2 py-1 shadow-md">
-                  <Text class="text-xs text-popover-foreground">新开对话或终端</Text>
-                </Tooltip>
-              }
-              class="items-center justify-center rounded-md px-2.5 py-1.5 hover:bg-muted"
-            >
-              <Icon name="plus" size={14} />
-            </ActionButton>
+            <AddTabButton loading={adding()} onPress={add} />
             <If when={history().length > 0}>
               <Button
                 testID="wt-tab-history"

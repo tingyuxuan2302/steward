@@ -158,3 +158,50 @@ test("最近搜索：任务历史里搜过的，清空后列出来，⌘K 里也
   expect(app.shows("id:global-search-command")).toBe(true);
   expect(app.shows("text:最近搜索")).toBe(false);
 });
+
+test("原始流水：只列会话和任务；点开再返回还在这个页签，搜过的词留着，点了直接搜", async () => {
+  const act = (id: number, kind: string, text: string) => ({
+    id,
+    at: "2026-12-01T02:00:00.000Z",
+    kind,
+    taskId: "old1",
+    source: "adhoc",
+    text,
+    link: null,
+  });
+  const app = await open("../AppHarness.tsx", {
+    network: {
+      ...routes(() => [oldTask]),
+      [`GET ${B}/activity*`]: {
+        body: [
+          act(9, "todo_done", "完成待办：报表 导出"),
+          act(8, "decision_requested", "待你决定：报表 导出"),
+          act(7, "decision_answered", "报表 导出 → 你的指示"),
+          act(6, "blocked", "报表 导出（已拦截）"),
+          act(5, "paused", "总开关已关闭"),
+          act(4, "action_failed", "Bash: 报表 导出（失败：exit 1）"),
+          act(3, "action", "Bash: 报表 导出"),
+          act(2, "task_done", "修好了客户报表导出"),
+          act(1, "task_created", "别的事"),
+        ],
+      },
+    },
+    width: 1200,
+    height: 800,
+  });
+  await app.press("id:nav-history");
+  await app.press("id:history-mode-activity");
+  await app.waitFor("id:activity-1");
+  for (const id of [3, 4, 5, 6, 7, 8, 9]) expect(app.shows(`id:activity-${id}`)).toBe(false);
+  // 和全局搜索一样按空格拆词
+  await app.type("id:history-search", "导出 报表");
+  await app.waitUntil(() => !app.shows("id:activity-1"));
+  await app.press("id:activity-2");
+  await app.waitFor("id:task-title");
+  await app.press("id:task-back");
+  await app.waitFor("id:activity-1");
+  await shot(app, "../../.superpowers/shot-activity-recent.png");
+  await app.press("id:history-recent-导出 报表");
+  await app.waitUntil(() => !app.shows("id:activity-1"));
+  expect(app.shows("id:activity-2")).toBe(true);
+});

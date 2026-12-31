@@ -126,6 +126,11 @@ export class Terminals {
     return this.sessions.has(taskId)
   }
 
+  /** 终端里那个进程的 pid；没在跑返回 null */
+  pid(taskId: string): number | null {
+    return this.sessions.get(taskId)?.proc.pid ?? null
+  }
+
   /** 进程还活着的终端 id（任务的和 shell 的都有） */
   aliveIds(): string[] {
     return [...this.sessions.keys()]

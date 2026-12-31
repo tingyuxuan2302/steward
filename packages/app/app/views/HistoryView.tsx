@@ -81,17 +81,21 @@ function ThreadBlock(props: { th: () => Thread; dayKey: string; expanded: boolea
   )
 }
 
-const MODES: { key: 'tasks' | 'activity'; label: string }[] = [
+type Mode = 'tasks' | 'activity'
+
+const MODES: { key: Mode; label: string }[] = [
   { key: 'tasks', label: '按会话' },
   { key: 'activity', label: '原始流水' },
 ]
 
+/** 上次看的是哪个页签：进详情再返回，页面会重新挂载，记在模块里才留得住 */
+const mode = signal<Mode>('tasks')
+
 /**
  * 回溯：以前的事都在这里，按天、按会话归拢，默认收起，要看再点开；顶部可搜人名、原话、结论。
- * 「原始流水」是每一步的明细，排查时才用。
+ * 「原始流水」是会话和任务的派活、完成、失败这些节点的明细，排查时才用。
  */
 export function HistoryView() {
-  const mode = signal<'tasks' | 'activity'>('tasks')
   const input = signal('')
   const q = signal('')
   const list = signal<Task[]>([])
@@ -179,7 +183,7 @@ export function HistoryView() {
         <Segmented testID="history-mode-" options={MODES} value={mode()} onChange={(m) => mode.set(m)} />
       </Toolbar>
       <If when={!input().trim() && recentSearches().length > 0}>
-        <View testID="history-recent" class="flex-row flex-wrap items-center gap-2 px-6 pt-3">
+        <View testID="history-recent" class={`flex-row flex-wrap items-center gap-2 pt-3 ${mode() === 'activity' ? 'px-5 pb-3' : 'px-6'}`}>
           <Text class="text-xs text-muted-foreground">最近搜索</Text>
           <Each of={[...recentSearches()]} key={(s) => s}>
             {(s) => (

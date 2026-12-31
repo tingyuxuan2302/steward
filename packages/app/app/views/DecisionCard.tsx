@@ -134,7 +134,8 @@ export function DecisionCard(props: { d: () => Decision; embedded?: boolean; mrU
   const remindOpen = signal(false)
   const remindTitle = signal(props.d().question)
   const remindAt = signal<string | null>(
-    guessRemindAt([props.d().question, props.d().suggestion, props.d().context], new Date(props.d().createdAt)),
+    // 开发提案的 suggestion 是整篇方案，里面的日期多是排期，不拿来猜
+    guessRemindAt([props.d().question, proposed ? null : props.d().suggestion, props.d().context], new Date(props.d().createdAt)),
   )
   const remindDone = signal<string | null>(null)
   const addRemind = async () => {
@@ -159,7 +160,7 @@ export function DecisionCard(props: { d: () => Decision; embedded?: boolean; mrU
     }
   }
   const ws = () => props.d().workspace
-  const canSend = () => props.d().replyTarget !== null && !ws()
+  const canSend = () => (props.d().replyTarget !== null || !!props.d().commentTarget) && !ws()
   return (
     <DropZone a={files} class={`gap-3 rounded-md px-4 pb-4 ${props.embedded ? '' : 'pl-10'}`}>
       <If when={ws()}>
@@ -185,7 +186,7 @@ export function DecisionCard(props: { d: () => Decision; embedded?: boolean; mrU
         )}
       </If>
       <View class="flex-row gap-4">
-        <If when={props.d().replyTarget?.permalink}>
+        <If when={props.d().replyTarget?.permalink ?? props.d().commentTarget?.url}>
           {(link) => (
             <Button onPress={() => void openUrl(link())} class="active:opacity-60">
               <Text class="text-xs text-primary">原消息</Text>
@@ -212,7 +213,7 @@ export function DecisionCard(props: { d: () => Decision; embedded?: boolean; mrU
       <AttachmentList a={files} testID={`decision-files-${id}`} />
       <If when={canSend() && hasFiles()}>
         <Text testID={`decision-files-hint-${id}`} class="text-xs text-muted-foreground">
-          附件只能交给它看，不能随「发送这段回复」发到 Slack；要直接发回复，先移除附件
+          附件只能交给它看，不能随回复一起发出去；要直接发回复，先移除附件
         </Text>
       </If>
       <If when={ws() && questions().length > 0}>
@@ -371,19 +372,17 @@ export function DecisionCard(props: { d: () => Decision; embedded?: boolean; mrU
             onPress={() => answer('send')}
             class="rounded-md bg-control px-3 py-1.5 active:opacity-70 disabled:opacity-40"
           >
-            <Text class="text-sm text-foreground">发送这段回复</Text>
+            <Text class="text-sm text-foreground">{props.d().commentTarget ? '发到 Meegle 评论区' : '发送这段回复'}</Text>
           </ActionButton>
         </If>
-        <If when={!ws()}>
-          <Button
-            testID={`decision-remind-toggle-${id}`}
-            disabled={busy()}
-            onPress={() => remindOpen.set(!remindOpen())}
-            class={`rounded-md px-3 py-1.5 active:opacity-70 disabled:opacity-40 ${remindOpen() ? 'bg-primary/15' : 'bg-control'}`}
-          >
-            <Text class="text-sm text-foreground">{remindDone() ? '再加一条定时待办' : '定时待办'}</Text>
-          </Button>
-        </If>
+        <Button
+          testID={`decision-remind-toggle-${id}`}
+          disabled={busy()}
+          onPress={() => remindOpen.set(!remindOpen())}
+          class={`rounded-md px-3 py-1.5 active:opacity-70 disabled:opacity-40 ${remindOpen() ? 'bg-primary/15' : 'bg-control'}`}
+        >
+          <Text class="text-sm text-foreground">{remindDone() ? '再加一条定时待办' : '定时待办'}</Text>
+        </Button>
         <ActionButton
           testID={`decision-dismiss-${id}`}
           loading={submitting() === 'dismiss'}

@@ -101,6 +101,14 @@ export function isSlackctlWrite(group?: string, action?: string): boolean {
   return Boolean(group && action && SLACKCTL_WRITE[group]?.has(action))
 }
 
+/** meegle <域> <动作>：动作里带写的词就算写，例如 comment add、workflow transition、workitem update */
+export function isMeegleWrite(values: string[]): boolean {
+  const at = values.findIndex((v) => basename(v) === 'meegle')
+  if (at < 0) return false
+  const [group, action] = values.slice(at + 1).filter((v) => !v.startsWith('-'))
+  return group !== 'inspect' && nameWords(action ?? '').some((w) => WRITE_WORDS.has(w))
+}
+
 /** gws（Google Workspace CLI）：方法名在服务、资源之后、第一个 -- 参数之前；只认得出的读方法放行，其余都算对外写 */
 const GWS_READ = /^(list|get|query|instances|export|\+agenda|\+triage|\+read)$|^(list|get|batchGet)[A-Z]/
 export function isGwsWrite(args: string[]): boolean {

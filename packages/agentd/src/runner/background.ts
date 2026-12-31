@@ -3,7 +3,8 @@
 // 回来：<task-notification> 里的 <task-id>x</task-id> 带 completed / failed / killed / stopped 状态。
 // 不算的：dev server 这类常驻服务（永远不会回来，算上任务就永远「在执行中」）；
 // 本次 claude 进程启动之前发起的（进程没了，它们也跟着没了）；用 TaskStop 停掉的（没有结束通知）；
-// 你又发过话、且已经挂了 2 小时以上的（多半是漏网的常驻服务）。你中途插一句话，之前的监控照样算在跑。
+// 你又发过话、且已经挂了 2 小时以上的标成 stale：可能是漏网的常驻服务，也可能真的还在跑，分不清，
+// 所以不再占着「执行中」，但也不当它没有（见 turn-end.ts）。你中途插一句话，之前的监控照样算在跑。
 
 const LAUNCH = [
   /running in background with ID: ([A-Za-z0-9]+)/,
@@ -16,7 +17,7 @@ const NOTIFY =
   /<task-notification>[\s\S]*?<task-id>([A-Za-z0-9]+)<\/task-id>[\s\S]*?<status>(\w+)<\/status>/g;
 /** TaskStop 的结果：停掉的后台活不会再有 <task-notification> */
 const STOPPED = /Successfully stopped task: ([A-Za-z0-9]+)/;
-/** 你又发过话之后，之前发起的后台活最多再等这么久（从发起算） */
+/** 你又发过话之后，之前发起的后台活从发起算超过这么久就标成 stale */
 const PRIOR_MAX_MS = 2 * 3600_000;
 const FINAL = new Set([
   "completed",
@@ -30,6 +31,8 @@ export interface PendingBackground {
   id: string;
   /** 发起时写的说明（description）；没写为 null */
   label: string | null;
+  /** 挂了 2 小时以上、你又发过话：分不清是真没跑完还是漏网的常驻服务 */
+  stale?: true;
 }
 
 const textOf = (content: unknown): string => {
@@ -113,8 +116,8 @@ export function pendingBackground(
     if (o.isSidechain === true) continue;
     const at = typeof o.timestamp === "string" ? Date.parse(o.timestamp) : NaN;
     if (isUserPrompt(o))
-      for (const [id, b] of launched)
-        if (b.at + PRIOR_MAX_MS < nowMs) launched.delete(id);
+      for (const b of launched.values())
+        if (b.at + PRIOR_MAX_MS < nowMs) b.stale = true;
     if (!Array.isArray(o.message?.content)) continue;
     for (const c of o.message.content as {
       type?: string;
@@ -150,5 +153,5 @@ export function pendingBackground(
   }
   return [...launched.values()]
     .filter((b) => !done.has(b.id))
-    .map(({ id, label }) => ({ id, label }));
+    .map(({ id, label, stale }) => ({ id, label, ...(stale && { stale }) }));
 }

@@ -181,7 +181,8 @@ export function toChat(entries: readonly TranscriptEntry[]): ChatItem[] {
   };
   for (const e of entries) {
     const m = (e.message ?? {}) as Record<string, unknown>;
-    if (m.isMeta === true) continue;
+    // 会话压缩后插进来的摘要也是 user 消息，但不是你说的话；「上下文已压缩」另有一条系统消息
+    if (m.isMeta === true || m.isCompactSummary === true) continue;
     // claude 自己记的时间才是真正发出的时间；e.at 是写进日志的时间，导入的旧会话全是导入那一刻
     const at = str(m.timestamp) || e.at;
     if (m.type === "system") {
@@ -270,7 +271,7 @@ export function closedOutcome(d: Decision): string {
   if (d.status === "dismissed" || a?.action === "dismiss") return "你忽略了这张卡";
   switch (a?.action) {
     case "replied":
-      return `你已在 Slack 亲自回复${quote(a.text)}，卡片自动收起`;
+      return `你已在 ${d.commentTarget ? "Meegle" : "Slack"} 亲自回复${quote(a.text)}，卡片自动收起`;
     case "superseded":
       return a.text?.trim() ? `已作废：${a.text.trim()}` : "被更新的问题取代，已作废";
     case "send":
@@ -1174,33 +1175,58 @@ export function ChatView(props: {
       retrying.set(false);
     }
   };
-  // 按 Esc 打断，先问一句免得误触；只在它正在跑、对话露着时占这个键，弹窗自己的 Esc 优先
-  const interruptible = () => props.alive() && props.running();
+  // 按 Esc 打断，先问一句免得误触；它没停下（在跑、排队、压缩、启动）且对话露着时占这个键，弹窗自己的 Esc 优先
+  const queued = () => props.task()?.status === "queued";
+  // computed：值没变就不重新绑键，免得盖过后开的弹窗、斜杠补全的 Esc
+  const interruptible = computed(() => props.running() || queued());
+  const stop = async (background: boolean) => {
+    error.set(null);
+    try {
+      if (background) await getApi().stopBackground(props.taskId);
+      else await getApi().interrupt(props.taskId);
+    } catch (e) {
+      error.set(`没有停成：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
   let asking = false;
   const confirmInterrupt = async () => {
     if (asking) return;
     asking = true;
     const id = props.taskId;
+    // 在等后台时这一轮已经说完，Esc 发给 claude 没有用，要停的是后台活
+    const waiting = props.background?.() ?? null;
+    const notStarted = queued();
     try {
       const { action } = await AlertDialog.show({
-        title: "打断 Claude？",
-        description: "它会停下手上这一步，已经做完的改动会保留。",
+        title: waiting ? "停止等待？" : notStarted ? "停止这个任务？" : "打断 Claude？",
+        description: waiting
+          ? `后台任务会一起停掉，没跑完的不会保留：${waiting}。对话还在，可以接着说。`
+          : notStarted
+            ? "它还没开始做这一轮。停下后对话还在，可以重新运行，也可以接着说。"
+            : "它会停下手上这一步，已经做完的改动会保留。",
         actions: [
-          { id: "cancel", label: "继续干活", role: "cancel" },
-          { id: "interrupt", label: "打断", role: "destructive" },
+          { id: "cancel", label: waiting || notStarted ? "继续等" : "继续干活", role: "cancel" },
+          { id: "interrupt", label: waiting || notStarted ? "停止" : "打断", role: "destructive" },
         ],
         closeOnEscape: true,
       });
-      // 弹窗开着时它可能已经跑完，或你切到了别的任务：这时不再发 Esc
-      if (action === "interrupt" && props.taskId === id && interruptible())
-        void press("\x1b");
+      // 弹窗开着时它可能已经跑完，或你切到了别的任务：这时不再停
+      if (action !== "interrupt" || props.taskId !== id || !interruptible()) return;
+      // 弹窗开着时后台活回来了、或刚转成等后台：和你确认的不是一回事，说一声，不替你停
+      if (!!waiting !== !!props.background?.())
+        error.set(
+          waiting
+            ? "没有停：后台任务刚回来，它已经接着做了。要打断再按一次 Esc"
+            : "没有打断：它刚做完这一步，在等后台任务。要停再按一次 Esc",
+        );
+      else void stop(!!waiting);
     } finally {
       asking = false;
     }
   };
   effect(() => {
-    // 画面展开时 Esc 是按给它的，不占
-    if (!props.visible() || !interruptible() || screenShown()) return;
+    // 画面展开时 Esc 是按给它的，不占；光标在输入框里时画面收不到，照样停
+    if (!props.visible() || !interruptible() || (screenShown() && !inputFocused())) return;
     // always：光标在输入框里时，不加的话 Esc 会被输入框吃掉
     return keymap.bind("escape", () => void confirmInterrupt(), {
       when: "always",
@@ -1245,7 +1271,9 @@ export function ChatView(props: {
             <If when={!props.running() && !failure()}>
               <ChatRow id="preparing" side="claude" head>
                 <Text testID="chat-preparing" class="text-xs text-muted-foreground">
-                  {props.compacting?.()
+                  {props.task()?.status === "cancelled"
+                    ? "已停下，这句还没发给它。「重新运行」会带上这句；直接发新的就不带了"
+                    : props.compacting?.()
                     ? "对话太长，先压缩上下文，一般不到一分钟，完了接着做…"
                     : `已收到，${(props.task() && queuedReason(props.task()!)) ?? "排队等开跑"}…`}
                 </Text>

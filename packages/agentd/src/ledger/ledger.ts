@@ -21,6 +21,7 @@ import type {
   TerminalDialog,
   WokenBy,
   ReplyTarget,
+  MeegleCommentTarget,
   SlackTrigger,
   StreamMessage,
   StoryInfo,
@@ -80,6 +81,21 @@ export interface ApprovalWait {
   at: string;
 }
 
+/** 任务提的、在盯合入和部署的 MR */
+export interface MrWait {
+  taskId: string;
+  url: string;
+  /** 合入后要等哪些环境、哪些地区部署；空数组表示合入就算完 */
+  deploys: { env: string; regions: string[] }[];
+  /** 要部署的应用；仓库不分应用时为空 */
+  apps: string[];
+  /** 对应的 Meegle 工作项 */
+  itemIds: string[];
+  /** 已经告诉过它的：失败的流水线 / job 链接、部署完的环境（env:<名字>） */
+  reported: string[];
+  at: string;
+}
+
 export const OUTPUT_LIMIT = 20000;
 export const INTERRUPTED_ERROR = "agentd 重启，任务中断";
 
@@ -105,6 +121,7 @@ type TaskPatch = Partial<
     | "contextTokens"
     | "reviewedAt"
     | "wokenBy"
+    | "commentTarget"
   >
 >;
 type NewAction = Omit<
@@ -148,6 +165,7 @@ const TASK_COLUMNS: Record<keyof TaskPatch, string> = {
   contextTokens: "context_tokens",
   reviewedAt: "reviewed_at",
   wokenBy: "woken_by",
+  commentTarget: "comment_target",
 };
 
 const FINAL_ACTIVITY: Partial<Record<TaskStatus, ActivityKind>> = {
@@ -196,6 +214,7 @@ function toTask(r: Row): Task {
     replyTarget: r.reply_target
       ? (JSON.parse(r.reply_target as string) as ReplyTarget)
       : null,
+    commentTarget: toCommentTarget(r),
     cwd: r.cwd as string,
     workspace: r.workspace
       ? (JSON.parse(r.workspace as string) as Workspace)
@@ -225,6 +244,11 @@ function toTask(r: Row): Task {
     finishedAt: (r.finished_at as string | null) ?? null,
   };
 }
+
+const toCommentTarget = (r: Row): MeegleCommentTarget | null =>
+  r.comment_target
+    ? (JSON.parse(r.comment_target as string) as MeegleCommentTarget)
+    : null;
 
 function toAction(r: Row): Action {
   return {
@@ -273,17 +297,21 @@ function parseOpenQuestions(raw: string): OpenQuestion[] {
 }
 
 function toDecision(r: Row): Decision {
+  const commentTarget = toCommentTarget(r);
   return {
     id: r.id as string,
     taskId: r.task_id as string,
     source: (r.task_source as TaskSource | null | undefined) ?? null,
-    from: fromOf(r.task_trigger),
+    from:
+      fromOf(r.task_trigger) ??
+      (commentTarget?.to.map((p) => p.name).join("、") || null),
     question: r.question as string,
     context: r.context as string,
     suggestion: (r.suggestion as string | null) ?? null,
     replyTarget: r.reply_target
       ? (JSON.parse(r.reply_target as string) as ReplyTarget)
       : null,
+    commentTarget,
     workspace: r.workspace
       ? (JSON.parse(r.workspace as string) as Workspace)
       : null,
@@ -505,6 +533,7 @@ export class Ledger {
     trigger?: SlackTrigger;
     workspace?: Workspace | null;
     replyTarget?: ReplyTarget | null;
+    commentTarget?: MeegleCommentTarget | null;
     /** 客户端幂等键：见 taskByClientId */
     clientId?: string | null;
     /** 需求页里另开的附属对话 */
@@ -518,8 +547,8 @@ export class Ledger {
       );
     const r = this.db
       .prepare(
-        `INSERT INTO tasks (id, source, object_key, prompt, status, cwd, created_at, trigger, workspace, reply_target, client_id, side, model)
-         VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+        `INSERT INTO tasks (id, source, object_key, prompt, status, cwd, created_at, trigger, workspace, reply_target, client_id, side, model, comment_target)
+         VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
       )
       .get(
         randomUUID(),
@@ -534,6 +563,7 @@ export class Ledger {
         input.clientId ?? null,
         input.side ? 1 : 0,
         input.model ?? null,
+        input.commentTarget ? JSON.stringify(input.commentTarget) : null,
       ) as Row;
     const task = toTask(r);
     this.reviveStory(task);
@@ -599,7 +629,7 @@ export class Ledger {
     if (keys.length > 0) {
       const sets = keys.map((k) => `${TASK_COLUMNS[k]} = ?`).join(", ");
       const values = keys.map((k) =>
-        k === "pendingConfirm" || k === "terminalDialog" || k === "wokenBy"
+        k === "pendingConfirm" || k === "terminalDialog" || k === "wokenBy" || k === "commentTarget"
           ? patch[k]
             ? JSON.stringify(patch[k])
             : null
@@ -1133,17 +1163,21 @@ export class Ledger {
     ).map(toAction);
   }
 
-  listActivity(opts: { before?: number; limit: number }): ActivityItem[] {
-    const rows =
-      opts.before !== undefined
-        ? this.db
-            .prepare(
-              `${ACTIVITY_SELECT} WHERE a.id < ? ORDER BY a.id DESC LIMIT ?`,
-            )
-            .all(opts.before, opts.limit)
-        : this.db
-            .prepare(`${ACTIVITY_SELECT} ORDER BY a.id DESC LIMIT ?`)
-            .all(opts.limit);
+  /**
+   * skipActions：不要成功的工具动作。它们占流水的绝大多数，会把别的记录挤出 limit；
+   * tasksOnly：只要任务本身的进展（派活、完成、失败……），客户端的流水页用
+   */
+  listActivity(opts: {
+    before?: number;
+    limit: number;
+    skipActions?: boolean;
+    tasksOnly?: boolean;
+  }): ActivityItem[] {
+    const rows = this.db
+      .prepare(
+        `${ACTIVITY_SELECT} WHERE a.id < ?${opts.skipActions ? " AND a.kind <> 'action'" : ""}${opts.tasksOnly ? " AND a.kind GLOB 'task_*'" : ""} ORDER BY a.id DESC LIMIT ?`,
+      )
+      .all(opts.before ?? Number.MAX_SAFE_INTEGER, opts.limit);
     return (rows as Row[]).map(toActivity);
   }
 
@@ -1365,6 +1399,13 @@ export class Ledger {
     return Number(r.changes) > 0;
   }
 
+  /** 这个来源事件记过没有（recordEvent 记的） */
+  hasEvent(source: string, key: string): boolean {
+    return !!this.db
+      .prepare("SELECT 1 FROM events WHERE source = ? AND key = ?")
+      .get(source, key);
+  }
+
   /**
    * 这条 Slack 消息别的频道里已经收过：Slack「把消息挪到另一个会话」时 ts 和发言人不变、只换频道，
    * 按 channel:ts 去重认不出来，会把整段对话再处理一遍。
@@ -1400,12 +1441,16 @@ export class Ledger {
     d: Pick<
       Decision,
       "taskId" | "question" | "context" | "suggestion" | "replyTarget"
-    > & { workspace?: Workspace | null; openQuestions?: OpenQuestion[] },
+    > & {
+      commentTarget?: MeegleCommentTarget | null;
+      workspace?: Workspace | null;
+      openQuestions?: OpenQuestion[];
+    },
   ): Decision {
     const r = this.db
       .prepare(
-        `INSERT INTO decisions (id, task_id, question, context, suggestion, reply_target, workspace, open_questions, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?) RETURNING *`,
+        `INSERT INTO decisions (id, task_id, question, context, suggestion, reply_target, comment_target, workspace, open_questions, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?) RETURNING *`,
       )
       .get(
         randomUUID(),
@@ -1414,6 +1459,7 @@ export class Ledger {
         d.context,
         d.suggestion,
         d.replyTarget ? JSON.stringify(d.replyTarget) : null,
+        d.commentTarget ? JSON.stringify(d.commentTarget) : null,
         d.workspace ? JSON.stringify(d.workspace) : null,
         d.openQuestions?.length ? JSON.stringify(d.openQuestions) : null,
         now(),
@@ -1449,7 +1495,7 @@ export class Ledger {
       send: "已发送你确认的回复",
       instruct: `你的指示：${answer.text ?? ""}`,
       dismiss: "已忽略",
-      replied: `你已在 Slack 回复：${answer.text ?? ""}`,
+      replied: `你已在 ${decision.commentTarget ? "Meegle" : "Slack"} 回复：${answer.text ?? ""}`,
       superseded: answer.text ?? "同一会话里有了更新的问题，这条作废",
       develop: `确认在 ${decision.workspace?.path ?? "?"} 开发`,
     }[answer.action];
@@ -1593,6 +1639,55 @@ export class Ledger {
 
   clearApprovalWaits(taskId: string): void {
     this.db.prepare("DELETE FROM approval_waits WHERE task_id = ?").run(taskId);
+  }
+
+  /** 任务登记要盯的 MR（再登记同一个会覆盖，重新盯） */
+  addMrWaits(
+    taskId: string,
+    waits: Omit<MrWait, "taskId" | "reported" | "at">[],
+  ): void {
+    const st = this.db.prepare(
+      "INSERT OR REPLACE INTO mr_waits (task_id, url, deploys, apps, item_ids, at) VALUES (?, ?, ?, ?, ?, ?)",
+    );
+    for (const w of waits)
+      st.run(
+        taskId,
+        w.url,
+        JSON.stringify(w.deploys),
+        JSON.stringify(w.apps),
+        JSON.stringify(w.itemIds),
+        now(),
+      );
+  }
+
+  listMrWaits(): MrWait[] {
+    return (
+      this.db.prepare("SELECT * FROM mr_waits ORDER BY at").all() as Row[]
+    ).map((r) => ({
+      taskId: r.task_id as string,
+      url: r.url as string,
+      deploys: JSON.parse(r.deploys as string) as MrWait["deploys"],
+      apps: JSON.parse(r.apps as string) as string[],
+      itemIds: JSON.parse(r.item_ids as string) as string[],
+      reported: JSON.parse(r.reported as string) as string[],
+      at: r.at as string,
+    }));
+  }
+
+  setMrReported(taskId: string, url: string, reported: string[]): void {
+    this.db
+      .prepare("UPDATE mr_waits SET reported = ? WHERE task_id = ? AND url = ?")
+      .run(JSON.stringify(reported), taskId, url);
+  }
+
+  /** 不盯了；不给 url 就清掉这个任务的全部 */
+  clearMrWaits(taskId: string, url?: string): void {
+    if (url === undefined)
+      this.db.prepare("DELETE FROM mr_waits WHERE task_id = ?").run(taskId);
+    else
+      this.db
+        .prepare("DELETE FROM mr_waits WHERE task_id = ? AND url = ?")
+        .run(taskId, url);
   }
 
   /** 记下 agentd 以你的身份发出的 Slack 消息，免得被当成「你亲自回复了」 */

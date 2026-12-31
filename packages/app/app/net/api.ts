@@ -20,6 +20,8 @@ export type SkillsAt = { task: string } | { path: string }
 export interface Api {
   state(): Promise<AgentState>
   activity(before?: number): Promise<ActivityItem[]>
+  /** 流水页要的：最近的任务进展，不混待办、决定、拦截；老版本 agentd 不认这个参数，返回的是混着的最近流水 */
+  taskActivity(): Promise<ActivityItem[]>
   /** 还没处理的失败任务，每个任务最近一条失败流水，不限今天；老版本 agentd 不认这个参数，返回的是最近的流水 */
   openFailures(): Promise<ActivityItem[]>
   /** 从「待你处理」删掉这几条（挂任务的连同该任务更早的一起），返回被标记的流水；老版本 agentd 没有 */
@@ -72,9 +74,13 @@ export interface Api {
   reopenTerminal(id: string): Promise<{ ok: boolean; result: 'already' | 'reopened' }>
   /** 对话模式发一句话：终端开着就打进去回车，关了就带着它接着会话重起 */
   sendMessage(id: string, text: string): Promise<{ ok: boolean; result: 'sent' | 'resumed' }>
-  /** 原样按键发给开着的 claude 终端（Esc 打断、数字选选项） */
+  /** 原样按键发给开着的 claude 终端（数字选选项、Esc 关框） */
   /** dialog：答的是哪个框（terminalDialog.at），框已经换了 agentd 会拒绝，免得按到别的上面 */
   sendKeys(id: string, keys: string, dialog?: string): Promise<{ ok: boolean }>
+  /** 停下它：在跑就打断这一轮，在排队、压缩、启动就取消；由 agentd 按当时的状态决定。老版本 agentd 没有这个接口 */
+  interrupt(id: string): Promise<{ ok: boolean; result: 'interrupted' | 'cancelled' }>
+  /** 停止等后台：关掉 claude 和它起的后台命令，对话留着；老版本 agentd 没有这个接口 */
+  stopBackground(id: string): Promise<{ ok: boolean }>
   /** 输入框打「/」时可调起的 skill 和命令（含所在目录的项目级）；还没有任务的新对话给 worktree 路径。老版本 agentd 没有这个接口 */
   skills(at: SkillsAt): Promise<SkillEntry[]>
   /** 本机 claude 存过、还没挂在任务上的会话，新的在前（输入框 /resume 挑一个接着聊）；老版本 agentd 没有这个接口 */
@@ -106,8 +112,8 @@ export interface Api {
     openAnswers?: string[],
   ): Promise<Decision>
   todos(status?: 'open' | 'done'): Promise<Todo[]>
-  /** 手动加一条待办；decisionId：从待你决定加的，任务/回复会话/原消息跟着它；remindAt：ISO 时间，到点提醒 */
-  createTodo(t: { title: string; detail?: string | null; decisionId?: string | null; remindAt?: string | null }): Promise<Todo>
+  /** 手动加一条待办；decisionId：从待你决定加的，任务/回复会话/原消息跟着它；taskId：在这条对话里标记的；remindAt：ISO 时间，到点提醒 */
+  createTodo(t: { title: string; detail?: string | null; decisionId?: string | null; taskId?: string | null; remindAt?: string | null }): Promise<Todo>
   /** 改提醒时间，null 取消提醒 */
   remindTodo(id: string, remindAt: string | null): Promise<Todo>
   completeTodo(id: string, reply: string | null): Promise<Todo>
@@ -152,7 +158,8 @@ export function createApi(o: { baseUrl: string; token: string }): Api {
   }
   return {
     state: () => call('GET', '/api/state'),
-    activity: (before) => call('GET', `/api/activity?limit=100${before === undefined ? '' : `&before=${before}`}`),
+    activity: (before) => call('GET', `/api/activity?limit=100&skip=action${before === undefined ? '' : `&before=${before}`}`),
+    taskActivity: () => call('GET', '/api/activity?limit=200&only=task'),
     openFailures: () => call('GET', '/api/activity?failed=1'),
     dismissActivity: (ids) => call('POST', '/api/activity/dismiss', { ids }),
     tasks: (status) => call('GET', `/api/tasks${status?.length ? `?status=${status.join(',')}` : ''}`),
@@ -190,6 +197,8 @@ export function createApi(o: { baseUrl: string; token: string }): Api {
     reopenTerminal: (id) => call('POST', `/api/tasks/${encodeURIComponent(id)}/terminal/open`),
     sendMessage: (id, text) => call('POST', `/api/tasks/${encodeURIComponent(id)}/message`, { text }),
     sendKeys: (id, keys, dialog) => call('POST', `/api/tasks/${encodeURIComponent(id)}/message`, { keys, ...(dialog ? { dialog } : {}) }),
+    interrupt: (id) => call('POST', `/api/tasks/${encodeURIComponent(id)}/interrupt`),
+    stopBackground: (id) => call('POST', `/api/tasks/${encodeURIComponent(id)}/background/stop`),
     skills: (at) => call('GET', 'task' in at ? `/api/skills?task=${encodeURIComponent(at.task)}` : `/api/skills?path=${encodeURIComponent(at.path)}`),
     claudeSessions: () => call('GET', '/api/claude-sessions'),
     importClaudeSession: (sessionId) => call('POST', '/api/claude-sessions/import', { sessionId }),

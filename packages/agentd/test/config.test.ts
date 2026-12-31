@@ -37,7 +37,7 @@ test('loadConfig fills defaults when config.yaml is missing', async () => {
     terminalIdleMinutes: 30,
     slack: { pollSeconds: 60, maxRepliesPerHour: 20, backend: 'auto', debounceSeconds: 45 },
     calendar: { enabled: true, pollSeconds: 300, calendarIds: ['primary'] },
-    meegle: { enabled: true, pollSeconds: 600, projectKey: null, host: 'project.larksuite.com', serverNode: 'Server Development', frontendNode: 'Admin Frontend Development', systemRepos: { new: null, old: null }, systemPatterns: { new: null, old: null }, storyField: null, techDocField: null },
+    meegle: { enabled: true, pollSeconds: 600, projectKey: null, host: 'project.larksuite.com', serverNode: 'Server Development', frontendNode: 'Admin Frontend Development', releaseNode: 'FE Release', systemRepos: { new: null, old: null }, systemPatterns: { new: null, old: null }, storyField: null, techDocField: null, comments: { enabled: true, pollSeconds: 180 } },
     approval: { origin: null, objects: null },
     release: null,
     learning: { enabled: true, model: 'sonnet' },

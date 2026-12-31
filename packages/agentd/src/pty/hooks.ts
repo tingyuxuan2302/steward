@@ -43,6 +43,11 @@ export const denyOutput = (reason: string) => ({
   hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
 })
 
+/** 放行，但换成改过的参数执行 */
+export const allowOutput = (updatedInput: Record<string, unknown>) => ({
+  hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow', updatedInput },
+})
+
 /** 交给你在终端里确认（--dangerously-skip-permissions 下钩子的 ask 也会弹框） */
 export const askOutput = (reason: string) => ({
   hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: reason },

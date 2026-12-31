@@ -739,6 +739,21 @@ test("cancel endpoint", async () => {
   expect(await r.json()).toEqual({ ok: true });
 });
 
+test("interrupt：排队的取消；在等后台、已经停下的不动", async () => {
+  const t = ledger.createTask({ source: "adhoc", prompt: "x", cwd: "/" });
+  const post = (id: string) =>
+    fetch(`${base}/api/tasks/${id}/interrupt`, { method: "POST", headers: auth });
+  expect(await (await post(t.id)).json()).toEqual({ ok: true, result: "cancelled" });
+  // 在跑、但 Esc 不管用（还在启动）：也取消
+  ledger.updateTask(t.id, { status: "running" });
+  expect(await (await post(t.id)).json()).toEqual({ ok: true, result: "cancelled" });
+  ledger.updateTask(t.id, { waitingBackground: "截图" });
+  expect((await post(t.id)).status).toBe(409);
+  ledger.updateTask(t.id, { status: "done", waitingBackground: null });
+  expect((await post(t.id)).status).toBe(409);
+  expect((await post("nope")).status).toBe(404);
+});
+
 test("retry endpoint requeues a failed task, closing its stuck terminal; running ones are refused", async () => {
   const t = ledger.createTask({ source: "adhoc", prompt: "x", cwd: "/" });
   ledger.updateTask(t.id, {
@@ -994,6 +1009,22 @@ test("todos are created, listed and completed through the api", async () => {
     body: JSON.stringify({ action: "done" }),
   });
   expect(again.status).toBe(409);
+});
+
+test("a todo marked in a conversation hangs on that conversation and its story, with the note kept", async () => {
+  const t = ledger.createTask({ source: "adhoc", prompt: "p", cwd: "/x", objectKey: "meegle:24100011" });
+  const post = (body: unknown) =>
+    fetch(`${base}/api/todos`, { method: "POST", headers: auth, body: JSON.stringify(body) });
+  expect((await post({ title: "x", taskId: "nope" })).status).toBe(404);
+  const created = await post({ title: "看数据", detail: "上线一周后再看", taskId: t.id });
+  expect(created.status).toBe(201);
+  expect(await created.json()).toMatchObject({
+    taskId: t.id,
+    storyId: "24100011",
+    title: "看数据",
+    detail: "上线一周后再看",
+    status: "open",
+  });
 });
 
 test("timed todos from a decision fire once at their time and can be rescheduled", async () => {

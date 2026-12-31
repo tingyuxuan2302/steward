@@ -129,6 +129,17 @@ test('pause persists across reopen and writes activity', () => {
   expect(ledger.listActivity({ limit: 1 })[0].kind).toBe('resumed')
 })
 
+test('listActivity skipActions：动作再多也不挤掉别的记录', () => {
+  for (let i = 0; i < 4; i++) ledger.recordAction({ ...base(), inputSummary: `c${i}` })
+  expect(ledger.listActivity({ limit: 2, skipActions: true }).map((a) => a.kind)).toEqual(['task_created'])
+})
+
+test('listActivity tasksOnly：只要任务本身的进展', () => {
+  ledger.recordAction({ ...base(), inputSummary: 'c' })
+  ledger.setPaused(true)
+  expect(ledger.listActivity({ limit: 1, tasksOnly: true }).map((a) => a.kind)).toEqual(['task_created'])
+})
+
 test('listActivity before cursor', () => {
   for (let i = 0; i < 4; i++) ledger.recordAction({ ...base(), inputSummary: `c${i}` })
   const all = ledger.listActivity({ limit: 10 })

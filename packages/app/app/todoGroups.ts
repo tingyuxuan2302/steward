@@ -22,7 +22,7 @@ export const idsInText = (text: string) =>
 export const idsOfTask = (t: Task | undefined) =>
   t
     ? [
-        ...(t.objectKey?.match(/^meegle:(\d+)$/)?.slice(1) ?? []),
+        ...(t.objectKey?.match(/^meegle(?:-comment)?:(\d+)$/)?.slice(1) ?? []),
         ...idsInText(
           [t.workspace?.branch, t.workspace?.path, t.cwd]
             .filter(Boolean)

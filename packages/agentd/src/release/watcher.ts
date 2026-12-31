@@ -107,9 +107,11 @@ export class ReleaseWatcher {
   }
 
   private api<T>(path: string): Promise<T> {
-    return (this.deps.glab ?? glabExec)(["api", path], this.deps.cwd).then(
-      (out) => JSON.parse(out) as T,
-    );
+    // agentd 不在仓库目录里跑：不指明域名，glab 会去查 gitlab.com
+    return (this.deps.glab ?? glabExec)(
+      ["api", path, "--hostname", this.deps.config.gitlabHost],
+      this.deps.cwd,
+    ).then((out) => JSON.parse(out) as T);
   }
 
   private async appsOf(iid: number): Promise<string[]> {

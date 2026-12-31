@@ -487,7 +487,7 @@ test("agentd not running shows guidance", async () => {
   await app.waitFor("id:retry");
 });
 
-test("blocked activity shows its reason", async () => {
+test("blocked activity stays out of the feed", async () => {
   const app = await open("../AppHarness.tsx", {
     network: routes(),
     width: 1200,
@@ -496,7 +496,9 @@ test("blocked activity shows its reason", async () => {
   await app.press("id:nav-history");
   await app.press("id:history-mode-activity");
   await app.keyboard.press("ctrl+2");
-  await app.waitFor("text:/禁止推送到受保护分支 master/");
+  await app.keyboard.press("ctrl+1");
+  await app.waitFor("id:activity-101");
+  expect(app.shows("id:activity-102")).toBe(false);
 });
 
 test("a running task streams Claude output live into the chat", async () => {
@@ -1074,6 +1076,62 @@ const runningT1 = () => ({
   },
   [`GET ${B}/terminals?task=t1`]: { body: [shellT1] },
   [`POST ${B}/tasks/t1/message`]: { body: { ok: true } },
+  [`POST ${B}/tasks/t1/interrupt`]: { body: { ok: true, result: "interrupted" } },
+});
+
+for (const queuedFor of ["compacting", "limit", "same_object", "paused", "asleep"])
+  test(`还没开跑（${queuedFor}）时按 Esc 也能停：确认后才停`, async () => {
+    const app = await open("../AppHarness.tsx", {
+      network: routes({
+        ...runningT1(),
+        [`GET ${B}/tasks/t1`]: {
+          body: {
+            ...detail,
+            task: { ...task, status: "queued", queuedFor, resumePrompt: "再出几版" },
+            terminal: { alive: false },
+          },
+        },
+      }),
+      width: 1200,
+      height: 800,
+    });
+    await openT1(app);
+    await app.waitFor("id:chat-preparing");
+    const stops = () =>
+      app.requests().filter((r) => r.method === "POST" && r.url === `${B}/tasks/t1/interrupt`).length;
+    let answer = "继续等";
+    app.onDialog(() => answer);
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => app.dialogs().length === 1);
+    expect(app.dialogs()[0].buttons).toEqual(["继续等", "停止"]);
+    await app.wait(100);
+    expect(stops()).toBe(0);
+    answer = "停止";
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => stops() === 1);
+  });
+
+test("停下后没送到的话还看得到，不再说在排队；Esc 不再问", async () => {
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      ...runningT1(),
+      [`GET ${B}/tasks/t1`]: {
+        body: {
+          ...detail,
+          task: { ...task, status: "cancelled", error: "已取消", resumePrompt: "再出几版" },
+          terminal: { alive: false },
+        },
+      },
+    }),
+    width: 1200,
+    height: 800,
+  });
+  await openT1(app);
+  await app.waitFor("text:再出几版");
+  await app.waitUntil(() => app.texts().some((t) => t.includes("已停下，这句还没发给它")));
+  await app.keyboard.press("escape");
+  await app.wait(100);
+  expect(app.dialogs().length).toBe(0);
 });
 
 test("Esc while it runs asks first, and only interrupts claude once confirmed", async () => {
@@ -1091,7 +1149,7 @@ test("Esc while it runs asks first, and only interrupts claude once confirmed", 
   const sent = () =>
     app
       .requests()
-      .filter((r) => r.method === "POST" && r.url === `${B}/tasks/t1/message`);
+      .filter((r) => r.method === "POST" && r.url === `${B}/tasks/t1/interrupt`);
   let answer = "继续干活";
   app.onDialog(() => answer);
   // 光标在输入框里也认
@@ -1105,8 +1163,41 @@ test("Esc while it runs asks first, and only interrupts claude once confirmed", 
   await app.keyboard.press("escape");
   await app.waitUntil(() => sent().length === 1);
   expect(app.dialogs().length).toBe(2);
-  expect(JSON.parse(sent()[0].body as string)).toEqual({ keys: "\x1b" });
   expect(app.value("id:chat-input")).toBe("半句话");
+});
+
+test("在等后台时按 Esc：问的是停止等待，确认后停后台，不往终端发 Esc；没停成要说出来", async () => {
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      ...runningT1(),
+      [`GET ${B}/tasks/t1`]: {
+        body: {
+          ...detail,
+          task: { ...task, status: "running", waitingBackground: "截图 等 2 项" },
+          terminal: { alive: true },
+        },
+      },
+      [`POST ${B}/tasks/t1/background/stop`]: { status: 409, body: { error: "有 1 个后台进程没停掉" } },
+    }),
+    width: 1200,
+    height: 800,
+  });
+  await openT1(app);
+  await app.waitFor("id:chat-working");
+  const posts = (path: string) =>
+    app.requests().filter((r) => r.method === "POST" && r.url === `${B}/tasks/t1/${path}`).length;
+  let answer = "继续等";
+  app.onDialog(() => answer);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.dialogs().length === 1);
+  expect(app.dialogs()[0].buttons).toEqual(["继续等", "停止"]);
+  await app.wait(100);
+  expect(posts("background/stop")).toBe(0);
+  answer = "停止";
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => posts("background/stop") === 1);
+  await app.waitUntil(() => app.texts().some((t) => t.includes("没有停成") && t.includes("有 1 个后台进程没停掉")));
+  expect(posts("interrupt")).toBe(0);
 });
 
 test("Esc does not ask to interrupt when nothing runs or the conversation is hidden behind a shell", async () => {
@@ -1191,6 +1282,56 @@ test("a decision can be turned into a timed todo; without a time in its context 
   await app.waitUntil(() => !app.shows("id:decision-remind-d1"));
 });
 
+test("dev decisions, blocked or not, can be turned into a timed todo too", async () => {
+  for (const id of ["d2", "d3", "d4"]) {
+    const app = await open("../AppHarness.tsx", {
+      network: routes(),
+      width: 1200,
+      height: 800,
+    });
+    await app.keyboard.press(id === "d2" ? "ctrl+0" : id === "d3" ? "ctrl+d" : "ctrl+u");
+    await app.press(`id:today-decision-${id}`);
+    await app.press(`id:decision-remind-toggle-${id}`);
+    await app.waitFor(`id:decision-remind-${id}`);
+    expect(app.shows(`id:decision-remind-at-${id}`)).toBe(true);
+  }
+});
+
+test("a timed todo added from a blocked dev decision is posted, and both leave 待你处理 until the time comes", async () => {
+  const at = new Date(Date.now() + 2 * 86400_000);
+  const day = `${at.getFullYear()}-${at.getMonth() + 1}-${at.getDate()}`;
+  const d = {
+    id: "d8", taskId: "t1", source: "slack", from: "阿哲", question: `等 ${day} 接口登记后再看`,
+    context: "", suggestion: "方案：2099-01-01 上线", replyTarget: null, status: "pending", answer: null,
+    createdAt: new Date().toISOString(), answeredAt: null,
+    workspace: { path: "/w/fe-wt/feat-a", repoPath: "/w/fe", branch: "feat/a", exists: true },
+    openQuestions: [{ question: "接口从哪拿？", options: [], blocking: true }],
+  };
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      [`GET ${B}/decisions*`]: { body: [d] },
+      [`POST ${B}/todos`]: { status: 201, body: {
+        id: "td8", taskId: "t1", source: "slack", from: "阿哲", title: d.question, detail: null, link: null, due: null,
+        remindAt: at.toISOString(), remindedAt: null, replyTarget: null, status: "open", createdAt: d.createdAt, doneAt: null,
+      } },
+    }),
+    width: 1200,
+    height: 800,
+  });
+  await app.press("id:today-decision-d8");
+  await app.press("id:decision-remind-toggle-d8");
+  await app.press("id:decision-remind-add-d8");
+  // 到点前卡片和待办都收起来，待办在「以后的待办」里能找到
+  await app.waitFor("id:today-later");
+  await app.waitUntil(() => !app.shows("id:today-decision-d8"));
+  expect(app.shows("id:today-handle")).toBe(false);
+  await app.press("id:today-later");
+  await app.waitFor("id:todo-remind-td8");
+  const body = JSON.parse(app.requests().find((r) => r.method === "POST")!.body as string);
+  expect(body.decisionId).toBe("d8");
+  expect(new Date(body.remindAt).getDate()).toBe(at.getDate());
+});
+
 test("a decision shows up with its count, and send posts the edited reply", async () => {
   const app = await open("../AppHarness.tsx", {
     network: routes({
@@ -1226,6 +1367,31 @@ test("a decision shows up with its count, and send posts the edited reply", asyn
     action: "send",
     text: "周五不行，下周二可以",
   });
+});
+
+test("Meegle 评论的卡片：显示谁评论的，能把改过的回复发到评论区", async () => {
+  const card = {
+    id: "dm1", taskId: "tm", source: "meegle", question: "后台时间能不能提前？", context: "多比在评论里问", suggestion: "可以，周三给", replyTarget: null,
+    commentTarget: { workItemId: "1234567", url: "https://m.example/story/detail/1234567", at: 0, to: [{ userKey: "1", name: "多比", email: "" }] },
+    workspace: null, openQuestions: [], status: "pending", from: "多比", answer: null, createdAt: "2026-12-31T02:00:00.000Z", answeredAt: null,
+  };
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      [`GET ${B}/decisions*`]: { body: [card] },
+      [`POST ${B}/decisions/dm1`]: { body: { ...card, status: "answered" } },
+    }),
+    width: 1200,
+    height: 800,
+  });
+  await app.keyboard.press("ctrl+6");
+  await app.press("id:today-decision-dm1");
+  await app.waitFor("text:发到 Meegle 评论区");
+  await app.waitFor("text:原消息");
+  await app.waitFor("text:多比");
+  await app.press("id:decision-send-dm1");
+  await app.waitUntil(() => app.requests().some((r) => r.method === "POST" && r.url === `${B}/decisions/dm1`));
+  const post = app.requests().find((r) => r.method === "POST" && r.url === `${B}/decisions/dm1`)!;
+  expect(JSON.parse(post.body as string)).toEqual({ action: "send", text: "可以，周三给" });
 });
 
 test("instruct and dismiss send the right action", async () => {
@@ -2165,6 +2331,7 @@ test("done on a todo with a future reminder asks first; keeping it sends nothing
     width: 1200,
     height: 800,
   });
+  await app.press("id:today-later");
   await app.waitFor("text:录手机端素材发给小黄");
   await app.press("id:todo-td1");
   await app.press("id:todo-done-td1");
@@ -2175,7 +2342,7 @@ test("done on a todo with a future reminder asks first; keeping it sends nothing
   expect(app.requests().some((r) => r.method === "POST")).toBe(false);
   await app.press("id:todo-done-td1");
   await app.press("id:todo-done-confirm-yes-td1");
-  await app.waitFor("text:今天没有要你处理的事。");
+  await app.waitFor("id:todo-td1", { state: "gone" });
   const post = app
     .requests()
     .find((r) => r.method === "POST" && r.url === `${B}/todos/td1`)!;
@@ -3639,6 +3806,61 @@ test("a worktree's terminals stay on the strip whichever conversation you look a
   await app.press(`id:side-group-${p}`);
   await app.waitFor("id:chat-input");
   expect(app.shows("id:task-terminal")).toBe(false);
+});
+
+test("a worktree without conversations can open terminals too, and they follow into its first conversation", async () => {
+  const p = "/w/fe-wt/idle";
+  const ws = { path: p, repo: "fe", repoPath: "/w/fe", branch: "feat/idle", exists: true };
+  const first = { ...task, id: "wf", prompt: "第一句", status: "done", cwd: p, workspace: ws };
+  const sh = { ...shellT1, id: "sh-idle", taskId: null, cwd: p, title: "idle" };
+  const app = await open("../AppHarness.tsx", {
+    network: routes({
+      [`GET ${B}/tasks?sidebar=1`]: { body: [] },
+      [`GET ${B}/branches`]: {
+        body: [
+          { ...ws, isMain: false, mr: null, base: null, ahead: null, behind: null, dirty: 0, lastCommitAt: "2026-11-20T10:00:00.000Z", lastSubject: null },
+        ],
+      },
+      [`GET ${B}/terminals`]: { body: [] },
+      [`GET ${B}/terminals?cwd=${encodeURIComponent(p)}`]: { body: [] },
+      [`GET ${B}/terminals?task=wf`]: { body: [] },
+      [`POST ${B}/terminals`]: { status: 201, body: sh },
+      [`DELETE ${B}/terminals/sh-idle`]: { body: { ok: true } },
+      [`POST ${B}/tasks`]: { status: 201, body: first },
+      [`GET ${B}/tasks/wf`]: { body: { ...detail, task: first } },
+    }),
+    platform: "macos",
+    width: 1200,
+    height: 800,
+  });
+  await app.waitFor(`id:side-group-${p}`);
+  await app.press(`id:side-group-${p}`);
+  await app.waitFor("id:new-chat-input");
+  await app.type("id:new-chat-input", "第一句");
+  await app.press("id:wt-tab-new");
+  await app.chooseMenuItem("新终端");
+  await app.waitFor("id:wt-shell-sh-idle");
+  await app.waitFor("id:task-terminal");
+  const post = app.requests().find((r) => r.method === "POST" && r.url === `${B}/terminals`);
+  expect(JSON.parse(String(post?.body))).toEqual({ cwd: p });
+  expect(app.shows("id:new-chat-input")).toBe(false);
+  // 它归这个 worktree，不混进全局终端页
+  await app.press("id:nav-terminal");
+  await app.waitFor("id:term-add");
+  expect(app.shows("id:term-tab-sh-idle")).toBe(false);
+  await app.press(`id:side-group-${p}`);
+  await app.waitFor("id:new-chat-input");
+  await app.press("id:wt-shell-sh-idle");
+  await app.waitFor("id:task-terminal");
+  // 切回新对话，敲的字还在；发出去后终端跟到这条对话的页签栏上
+  await app.press("id:wt-tab-draft");
+  await app.waitFor("id:new-chat-input");
+  await app.press("id:new-chat-send");
+  await app.waitFor("id:wt-tab-wf");
+  await app.press("id:wt-shell-sh-idle");
+  await app.waitFor("id:task-terminal");
+  await app.press("id:wt-shell-close-sh-idle");
+  await app.waitFor("id:chat-input");
 });
 
 test("failed rows in 待你处理 can be deleted one by one or in a batch", async () => {

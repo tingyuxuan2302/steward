@@ -210,7 +210,7 @@ export function dayLabel(iso: string, now = new Date()): string {
 export function conversationOf(t: { source: string; trigger: { channel: string; channelName: string; isDm: boolean; userName: string } | null }): { key: string; label: string } {
   const tr = t.trigger
   if (tr) return tr.isDm ? { key: `slack:${tr.channel}`, label: `${tr.userName} · 私信` } : { key: `slack:${tr.channel}`, label: `#${tr.channelName}` }
-  return t.source === 'adhoc' ? { key: 'adhoc', label: '手动派活' } : { key: t.source, label: t.source === 'slack' ? 'Slack' : t.source }
+  return t.source === 'adhoc' ? { key: 'adhoc', label: '手动派活' } : { key: t.source, label: t.source === 'slack' ? 'Slack' : t.source === 'meegle' ? 'Meegle 评论' : t.source }
 }
 
 /** 任务落在哪个 worktree：「仓库 · 分支」 */

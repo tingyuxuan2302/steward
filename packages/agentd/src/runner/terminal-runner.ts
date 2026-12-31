@@ -13,10 +13,12 @@ import {
   askOutput,
   denyOutput,
   HOOK_EVENTS,
+  allowOutput,
   hookTimeout,
   type HookHub,
   type HookInput,
 } from "../pty/hooks.js";
+import { leanSlack, type LeanSlack } from "../slack/plugin.js";
 import {
   DEFAULT_SIZE,
   type PtySpawn,
@@ -41,11 +43,19 @@ import {
 import { formContent, formFields, formOutput } from "./mcp-form.js";
 import { endTurn } from "./turn-end.js";
 import { pendingBackground, type PendingBackground } from "./background.js";
+import { killProcs, snapshotDescendants } from "../pty/process-tree.js";
 import { supersedeForNewTurn } from "../decisions.js";
 
 export interface TerminalRunnerDeps extends Pick<
   RunnerDeps,
-  "ledger" | "config" | "currentBranch" | "hooksDir" | "slack" | "replyLimiter"
+  | "ledger"
+  | "config"
+  | "currentBranch"
+  | "hooksDir"
+  | "slack"
+  | "replyLimiter"
+  | "slackPlugin"
+  | "meegle"
 > {
   terminals: Terminals;
   hub: HookHub;
@@ -66,6 +76,11 @@ export interface TerminalRunnerDeps extends Pick<
   goalCheckMs?: number;
   /** 续跑前压缩会话（测试里换掉）；失败返回原因 */
   compact?: (o: CompactOptions) => Promise<string | null>;
+  /** 停止等后台时查、结束 claude 起的子进程（测试里换掉） */
+  processes?: {
+    snapshot: typeof snapshotDescendants;
+    kill: typeof killProcs;
+  };
   /** 你在对话里接着说、但得先压缩：任务交给队列马上开跑（不占着发送请求等，取消和关机也管得到）；不给就直接跑 */
   startNow?: (t: Task) => void;
 }
@@ -141,6 +156,8 @@ interface Live {
   /** 画面上确实开着命令面板 */
   panel: boolean;
   tail: TranscriptTail;
+  /** 你按 Esc 停止等后台，正在关 claude：退出时按「你打断了这一轮」收尾，不算意外退出 */
+  stopping: boolean;
   /** 这一轮在等的结果；轮与轮之间（你在终端里接着聊）为 null */
   turn: ((o: Outcome) => void) | null;
   promptSeen: boolean;
@@ -157,7 +174,7 @@ interface Live {
   restartForModel: boolean;
   /** 本次 claude 进程的启动时间：更早发起的后台活已经随旧进程没了 */
   spawnedAt: number;
-  /** 上一轮结束时还没回来的后台活：在等它们时不回收终端（关了终端它们也就没了） */
+  /** 上一轮结束时还没回来的后台活（含挂了太久的）：它们没结束就不自动关终端（关了终端它们也就没了） */
   background: PendingBackground[];
   /** 你在确认卡上改过的那条消息：claude 照着改后的原文重发时直接放行，不再问一遍 */
   approvedEdit: {
@@ -468,6 +485,8 @@ export function claudeArgs(o: {
   agents?: Record<string, AgentSpec>;
   /** 精简环境，见 isLean */
   lean?: boolean;
+  /** 精简环境里挂 Slack 插件；没装为 null */
+  leanSlack?: LeanSlack | null;
   /** 不给就只起会话、停在输入框等你（换模型后重起） */
   prompt: string | null;
 }): string[] {
@@ -477,19 +496,19 @@ export function claudeArgs(o: {
     o.model,
     "--dangerously-skip-permissions",
     "--settings",
-    JSON.stringify(o.settings),
+    JSON.stringify({ ...(o.settings as object), ...o.leanSlack?.settings }),
     "--mcp-config",
     JSON.stringify(o.mcp),
     "--append-system-prompt",
     o.rules,
     "--disallowedTools",
-    [...WORKTREE_TOOLS].join(","),
+    [...WORKTREE_TOOLS, ...(o.leanSlack?.disallowedTools ?? [])].join(","),
     ...(o.agents ? ["--agents", JSON.stringify(o.agents)] : []),
     ...(o.lean
       ? [
           "--setting-sources",
           "project",
-          "--strict-mcp-config",
+          ...(o.leanSlack ? [] : ["--strict-mcp-config"]),
           "--tools",
           LEAN_TOOLS.join(","),
           "--disable-slash-commands",
@@ -600,10 +619,13 @@ export class TerminalRunner {
       });
       return "resumed";
     }
-    // 两轮之间接着说、上下文又快满了：先压缩，再带着这句话续会话
+    // 两轮之间接着说、上下文又快满了：先压缩，再带着这句话续会话。
+    // 压缩要关掉终端，还有后台活没结束时不做，话直接打进终端
     const l = this.live.get(taskId);
+    if (l?.stopping) throw new Error("正在停后台任务，停好了再发一次");
     if (
       needsCompact(task) &&
+      !(l?.background.length && terminals.alive(taskId)) &&
       !isCompact(text) &&
       !(l && this.busy(taskId, l)) &&
       task.status !== "running" &&
@@ -786,6 +808,7 @@ export class TerminalRunner {
       heldStop: null,
       panelMaybeOpen: false,
       panel: false,
+      stopping: false,
       tail: new TranscriptTail((m) => {
         ledger.appendTranscript(id, m);
         if (isLocalOutput(m)) {
@@ -880,6 +903,50 @@ export class TerminalRunner {
     return this.deps.terminals.kill(taskId);
   }
 
+  /**
+   * 打断正在跑的这一轮：往终端发 Esc。claude 还没收到这一轮的话（刚启动、卡在启动界面）或终端没开着时，
+   * Esc 不起作用，返回 false，由调用方取消任务。
+   */
+  interrupt(taskId: string): boolean {
+    const l = this.live.get(taskId);
+    if (l?.turn && !l.promptSeen) return false;
+    return this.input(taskId, "\x1b");
+  }
+
+  /**
+   * 停止等后台：这一轮已经说完，Esc 对 claude 不起作用，只能关掉它，连同它起的后台命令。
+   * 会话留着，之后发消息会 --resume 接着聊。
+   */
+  async stopBackground(taskId: string): Promise<void> {
+    const { ledger, terminals } = this.deps;
+    const l = this.live.get(taskId);
+    if (l?.stopping) return;
+    const waiting = () => {
+      const t = ledger.getTask(taskId);
+      return t?.status === "running" && !!t.waitingBackground && !l?.turn;
+    };
+    const pid = terminals.pid(taskId);
+    if (!l || pid === null || !waiting())
+      throw new Error("它没在等后台任务，看一眼现在在做什么");
+    const { snapshot, kill } = this.deps.processes ?? {
+      snapshot: snapshotDescendants,
+      kill: killProcs,
+    };
+    // 先记下子进程：claude 退了就认不出哪些是它起的了
+    const procs = await snapshot(pid);
+    if (l.stopping) return;
+    if (this.live.get(taskId) !== l || !waiting())
+      throw new Error("后台任务刚回来，它已经接着做了");
+    l.stopping = true;
+    terminals.note(taskId, "—— 你停止了等待，后台任务一起停掉 ——");
+    await terminals.kill(taskId);
+    const left = await kill(procs);
+    if (left.length)
+      throw new Error(
+        `有 ${left.length} 个后台进程没停掉（pid ${left.map((p) => p.pid).join("、")}）`,
+      );
+  }
+
   private scheduleIdle(taskId: string): void {
     const l = this.live.get(taskId);
     if (!l) return;
@@ -925,6 +992,7 @@ export class TerminalRunner {
       me: this.deps.slack?.me ?? null,
       limiter: this.deps.replyLimiter ?? new ReplyLimiter(20),
       repos: config.repos,
+      meegle: this.deps.meegle,
     };
   }
 
@@ -1116,7 +1184,7 @@ export class TerminalRunner {
             meta(i),
           );
           if (!d.allow) return denyOutput(d.reason);
-          if (!d.ask) return {};
+          if (!d.ask) return d.updatedInput ? allowOutput(d.updatedInput) : {};
           const tool = String(i.tool_name ?? "");
           const edit = confirmEdit(tool, i.tool_input);
           // 照你在确认卡上改的原文重发：直接放行（换了收件人或内容对不上就照常问）
@@ -1465,7 +1533,16 @@ export class TerminalRunner {
         agent: { type: "http", url: `${base}/mcp/${id}`, headers: auth },
       },
     };
-    const rules = systemRules(ledger, current);
+    const rules = systemRules(
+      ledger,
+      current,
+      Boolean(this.deps.slackPlugin),
+    );
+    const lean = isLean(current);
+    const slack =
+      lean && this.deps.slackPlugin
+        ? leanSlack(this.deps.slackPlugin, task.cwd)
+        : null;
     const args = claudeArgs({
       sessionId,
       resume,
@@ -1474,13 +1551,15 @@ export class TerminalRunner {
       mcp,
       rules,
       agents: codeAnalyst(config.model),
-      lean: isLean(current),
+      lean,
+      leanSlack: slack,
       prompt,
     });
     const env = childEnv(process.env, {
       ...gitHookEnv(this.deps.hooksDir, config.protectedBranches),
       TERM: "xterm-256color",
       COLORTERM: "truecolor",
+      ...slack?.env,
     });
     // 起会话的目录（比如当时的 worktree）已经删了：claude 进不去目录会一声不吭地退出。
     // 会话记录按这个目录存，换目录 --resume 找不到，所以建个空目录接着会话
@@ -1606,7 +1685,9 @@ export class TerminalRunner {
         terminals.note(id, `—— claude 没起来就退出了（exit ${e.exitCode}）——`);
       const turn = live.turn;
       live.turn = null;
-      if (turn) turn({ kind: "exit", code: e.exitCode, output: live.promptSeen ? "" : lastLines(raw) });
+      if (live.stopping && !this.closing && ledger.getTask(id)?.status === "running")
+        this.finishRound(id, live, ledger.getTask(id)?.result ?? "", [], true);
+      else if (turn) turn({ kind: "exit", code: e.exitCode, output: live.promptSeen ? "" : lastLines(raw) });
       else if (!this.closing && ledger.getTask(id)?.status === "running")
         // agentd 退出时不动它：这一轮已说完在等后台活、或你接着聊的那一轮，不在队列里，
         // 留着「在跑」，下次启动 recoverInterrupted 就会续上。

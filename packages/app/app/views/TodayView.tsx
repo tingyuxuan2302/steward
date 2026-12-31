@@ -122,9 +122,10 @@ const whoOf = (
   if (given) return given;
   const t = taskId ? tasks().get(taskId) : undefined;
   if (t?.trigger) return named(conversationOf(t).label.replace(" · 私信", ""));
+  if (t?.commentTarget) return t.commentTarget.to.map((p) => p.name).join("、");
   return (t?.source ?? source) === "slack" ? "Slack" : null;
 };
-/** 标题右边的「谁」：Slack 来的才有，其余不占位 */
+/** 标题右边的「谁」：Slack 和 Meegle 评论来的才有，其余不占位 */
 function WhoTag(props: { text: string | null }) {
   return (
     <If when={props.text}>
@@ -2226,7 +2227,7 @@ export function TodayView() {
               class="self-start flex-row items-center gap-1.5 px-1 active:opacity-60"
             >
               <Disclosure open={showLater()} />
-              <Text class="text-xs text-muted-foreground">{`以后才截止的待办 ${laterTodos().length} 项`}</Text>
+              <Text class="text-xs text-muted-foreground">{`以后的待办 ${laterTodos().length} 项`}</Text>
             </Button>
             <If when={showLater()}>
               <ListCard>

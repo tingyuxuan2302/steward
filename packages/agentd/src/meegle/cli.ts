@@ -1,9 +1,10 @@
-// 通过本机 meegle CLI（自带飞书项目授权）读工作项。只读：只调 workitem query / workflow get-node。
+// 通过本机 meegle CLI（自带飞书项目授权）读工作项和评论。唯一的写操作是 addComment：经 reply.ts 调（有代码依据自动回，或你在卡片上点「发送」）。
+import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { MeegleDoc, MeegleItem } from "@personal-agent/protocol";
+import type { MeegleCommentTarget, MeegleDoc, MeegleItem } from "@personal-agent/protocol";
 
 export type MeegleExec = (args: string[]) => Promise<unknown>;
 
@@ -248,6 +249,31 @@ const NODE_STATUS: Record<string, string> = {
   finished: "已完成",
 };
 
+/** 我参与的、还没了结的工作项 */
+export interface MeegleWorkItem {
+  id: string;
+  kind: "story" | "issue";
+  title: string;
+  url: string;
+}
+
+export interface MeegleComment {
+  id: string;
+  content: string;
+  /** 发表时间，毫秒 */
+  at: number;
+  /** 评论人的 user_key */
+  by: string;
+}
+
+export type MeegleUser = MeegleCommentTarget["to"][number];
+
+/** 评论里 @ 人的写法（正文里跟在「@名字」后面的注释块）；id 用 user_key，lark_user_id 是 19 位整数，过 JSON 会丢精度 */
+const mention = (u: MeegleUser) =>
+  `@${u.name}<!-- mention:${JSON.stringify({ blockId: randomUUID(), id: u.userKey, cn_name: u.name, en_name: u.name, email: u.email, type: 0, avatar_url: "", blockType: "user" })} -->`;
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
 export class MeegleClient {
   /** 技术文档链接是谁填的（user_key），按「需求号 链接」记，免得每轮都翻操作记录 */
   private docAuthors = new Map<string, string | null>();
@@ -414,6 +440,110 @@ export class MeegleClient {
         };
       })
       .sort((a, b) => (a.tag ?? "P9").localeCompare(b.tag ?? "P9"));
+  }
+
+  /** 我自己的 user_key */
+  async me(): Promise<string> {
+    const d = (await this.exec(["user", "me"])) as { user_key?: string } | null;
+    if (!d?.user_key) throw new Error("meegle user me 没有返回 user_key");
+    return d.user_key;
+  }
+
+  async user(key: string): Promise<MeegleUser> {
+    const d = (await this.exec([
+      "user",
+      "search",
+      "--user-keys",
+      key,
+      "--project-key",
+      this.o.projectKey,
+    ])) as { user_key?: string; name_cn?: string; email?: string }[] | null;
+    const u = d?.find((x) => x.user_key === key);
+    if (!u?.name_cn) throw new Error(`查不到 Meegle 用户 ${key}`);
+    return { userKey: key, name: u.name_cn, email: u.email ?? "" };
+  }
+
+  /** 我参与的、还没了结的需求和缺陷 */
+  async participating(): Promise<MeegleWorkItem[]> {
+    const list = async (kind: MeegleWorkItem["kind"], closed: string) =>
+      (
+        await this.mql(
+          `SELECT \`work_item_id\`, \`name\` FROM \`${this.o.projectKey}\`.\`${kind}\` ` +
+            `WHERE array_contains(all_participate_persons(), current_login_user()) AND \`work_item_status\` NOT IN (${closed})`,
+        )
+      ).map((r) => {
+        const id = String(cell(r, "work_item_id"));
+        return {
+          id,
+          kind,
+          title: String(cell(r, "name") ?? ""),
+          url: this.url(kind, id),
+        };
+      });
+    return [
+      ...(await list("story", "'Closed', 'Terminated'")),
+      ...(await list("issue", "'Closed', \"WON'T FIX\"")),
+    ];
+  }
+
+  /** 一个工作项下 since（毫秒）之后的评论，按时间先后。接口全租户每秒 5 次，别人也在用，被限流时隔一会儿再试，最多 3 次 */
+  async comments(id: string, since: number): Promise<MeegleComment[]> {
+    const out: MeegleComment[] = [];
+    for (let page = 1; ; page++) {
+      const args = [
+        "comment",
+        "list",
+        "--project-key",
+        this.o.projectKey,
+        "--work-item-id",
+        id,
+        "--start-time",
+        String(since),
+        "--page-num",
+        String(page),
+      ];
+      const call = (retries: number): Promise<unknown> =>
+        this.exec(args).catch(async (e: unknown) => {
+          if (!retries || !/rate ?limit/i.test(String(e))) throw e;
+          await sleep(1500);
+          return call(retries - 1);
+        });
+      const d = (await call(3)) as {
+        comments?: {
+          comment_id: string;
+          content: string;
+          created_at: string;
+          creator: string;
+        }[];
+        pagination?: { total?: number };
+      };
+      const got = d.comments ?? [];
+      for (const c of got)
+        out.push({
+          id: c.comment_id,
+          content: c.content,
+          // 「2026-12-29 03:58:47」，是 UTC
+          at: Date.parse(`${c.created_at.replace(" ", "T")}Z`),
+          by: c.creator,
+        });
+      if (!got.length || out.length >= (d.pagination?.total ?? 0)) return out;
+    }
+  }
+
+  /** 以我的身份在工作项下发评论：开头真 @ 要回的人并通知他们 */
+  async addComment(target: MeegleCommentTarget, text: string): Promise<unknown> {
+    return this.exec([
+      "comment",
+      "add",
+      "--project-key",
+      this.o.projectKey,
+      "--work-item-id",
+      target.workItemId,
+      "--content",
+      [...target.to.map(mention), text.trim()].join(" "),
+      ...(target.to.length ? ["--notify-user-type", "user_key"] : []),
+      ...target.to.flatMap((u) => ["--notify-user-list", u.userKey]),
+    ]);
   }
 
   /** 按需求号查名字；查不到的（不是需求、没权限）不在结果里 */

@@ -13,8 +13,10 @@ import { supersedeOlder } from "../decisions.js";
 import type { ApprovalWait, Ledger } from "../ledger/ledger.js";
 import { FOLLOW_UP_DELAY_MS } from "../learning/learner.js";
 import { replyTargetOf } from "../slack/reply-target.js";
-import { openTodosAbout, relatedOpenTodos, supersedeOlderWaits } from "../todo-thread.js";
+import { openTodosAbout, relatedOpenTodos, storyIdOf, supersedeOlderWaits } from "../todo-thread.js";
+import { deployText, parseMrUrl } from "../mr/follow.js";
 import { dmWaitKeys, watchReplies } from "../slack/dm-wait.js";
+import type { MeegleReplyContext } from "../meegle/reply.js";
 import {
   branchRule,
   kickstartBranchRe,
@@ -57,7 +59,7 @@ export interface SlackPoster {
  * 代发消息末尾的署名，识别代发时要认：第一种是早先 agentd 自己加的（现在不加了，历史消息里还有）。
  */
 /** 第二种是 Slack 里 Claude 应用自动加的，用户 ID 每个 workspace 不一样 */
-const AI_SIGNATURE = /(?:_🤖 由 Claude 代发_|Sent using <@U[A-Z0-9]+>)/;
+const AI_SIGNATURE = /(?:_🤖 由 Claude 代发_|\*?Sent using\*? <@U[A-Z0-9]+(?:\|[^>]*)?>)/;
 const AI_SIGNATURE_AT_END = new RegExp(`${AI_SIGNATURE.source}$`);
 
 export function hasAiSignature(text: string): boolean {
@@ -147,7 +149,7 @@ async function resolveAddressee(
       return { channel: target.channel, isDm: false, userId: id };
   }
   throw new Error(
-    `这是群聊，要真 @ 对方才收得到提醒：会话里找不到叫「${g}」的人。用 slack_search_users 查到对方的用户 ID，开头写成「<@ID>」再调一次 reply_slack`,
+    `这是群聊，要真 @ 对方才收得到提醒：会话里找不到叫「${g}」的人。用 slack_search_users 查到对方的用户 ID，开头写成「<@ID>」再发一次`,
   );
 }
 
@@ -189,6 +191,8 @@ export interface AgentToolContext {
   objects?: ObjectQuery;
   /** 按 ID 查审批单；不传用 agentd approval login 存的凭据调审批系统 */
   approval?: InstanceQuery;
+  /** 自动回 Meegle 评论用；没接 Meegle 为空 */
+  meegle?: MeegleReplyContext["meegle"];
 }
 
 export async function replySlack(
@@ -201,18 +205,43 @@ export async function replySlack(
       "这个任务既不是 Slack 消息触发的，派活时也没绑定 Slack 会话，不能用 reply_slack",
     );
   if (!ctx.slack) throw new Error("Slack 未配置");
-  if (!args.text.trim()) throw new Error("回复内容为空");
-  if (await repliedByMe(ctx)) return ALREADY_REPLIED;
-  const to = await resolveAddressee(ctx, args.text, t);
+  const text = await prepareReply(ctx, args.text, t);
+  if (text === null) return ALREADY_REPLIED;
+  const r = await ctx.slack.postMessage({
+    channel: t.channel,
+    text,
+    threadTs: t.threadTs,
+  });
+  noteReply(ctx, { ...r, threadTs: t.threadTs }, args.text);
+  const link = await ctx.slack.permalink(r.channel, r.ts);
+  return `已回复${link ? `：${link}` : ""}`;
+}
+
+/**
+ * 回来源会话发出前的检查（reply_slack 和 Slack 插件共用）：占一条每小时额度，返回真正要发的正文
+ * （群里补上 @、去掉残留署名）；用户本人已经回过返回 null；不能发就抛错。
+ */
+export async function prepareReply(
+  ctx: AgentToolContext,
+  text: string,
+  t: { channel: string; threadTs: string | null },
+): Promise<string | null> {
+  if (!text.trim()) throw new Error("回复内容为空");
+  if (await repliedByMe(ctx)) return null;
+  const to = await resolveAddressee(ctx, text, t);
   if (!ctx.limiter.take())
     throw new Error(
       `已达到每小时 ${ctx.limiter.max} 条的 Slack 回复上限，请改用 request_decision 交给用户`,
     );
-  const r = await ctx.slack.postMessage({
-    channel: t.channel,
-    text: unsigned(addressed(args.text, to, ctx.me)),
-    threadTs: t.threadTs,
-  });
+  return unsigned(addressed(text, to, ctx.me));
+}
+
+/** 回来源会话发出后的登记（reply_slack 和 Slack 插件共用）：记成代发、过会儿看有没有更正、等对方回复 */
+export function noteReply(
+  ctx: Pick<AgentToolContext, "ledger" | "task">,
+  r: { channel: string; ts: string; threadTs: string | null },
+  text: string,
+): void {
   ctx.ledger.markOwnPost(r.channel, r.ts);
   // 过一会回来看你有没有在后面更正它
   if (ctx.task.source === "slack")
@@ -220,25 +249,19 @@ export async function replySlack(
       {
         kind: "followup",
         taskId: ctx.task.id,
-        target: { channel: r.channel, threadTs: t.threadTs },
+        target: { channel: r.channel, threadTs: r.threadTs },
         sentTs: r.ts,
-        text: args.text,
+        text,
       },
       `followup:${r.channel}:${r.ts}`,
       Date.now() + FOLLOW_UP_DELAY_MS,
     );
-  watchReplies(ctx.ledger, ctx.task, {
-    channel: r.channel,
-    ts: r.ts,
-    threadTs: t.threadTs,
-  });
-  const link = await ctx.slack.permalink(r.channel, r.ts);
-  return `已回复${link ? `：${link}` : ""}`;
+  watchReplies(ctx.ledger, ctx.task, r);
 }
 
 /**
- * 以用户身份发 Slack 消息到任意会话（私信、频道、线程）。Slack 插件不可用时的备用：
- * 「via Claude」标志由 Slack 按发送应用加，这里走 agentd 的用户 token，带不上。
+ * 以用户身份发 Slack 消息到任意会话（私信、频道、线程）。装了 Slack 插件时 ctx.slack 也是经插件发的（见 plugin-send.ts），
+ * 带「via Claude」标志；没装才走 agentd 的用户 token。
  * 发私信会登记等回复，对方一回就接着这个会话。
  */
 export async function sendSlackMessage(
@@ -314,21 +337,30 @@ export async function requestDecision(
   },
 ): Promise<string> {
   const t = replyTargetOf(ctx.task);
+  // 现读：同一会话里又来了评论，要回的人会变
+  const commentTarget = ctx.ledger.getTask(ctx.task.id)?.commentTarget ?? null;
   const d = ctx.ledger.createDecision({
     taskId: ctx.task.id,
     question: args.question,
     context: args.context,
     suggestion: args.suggestion?.trim() ? args.suggestion : null,
     replyTarget: t,
+    commentTarget,
   });
   supersedeOlder(ctx.ledger, d);
   if (args.notify !== false && ctx.slack && ctx.me) {
     const lines = [`🙋 待你决定：${args.question}`];
-    if (t?.permalink) lines.push(`原消息：${t.permalink}`);
+    const from = t?.permalink ?? commentTarget?.url;
+    if (from) lines.push(`原消息：${from}`);
     if (args.suggestion) lines.push(`它的建议：${args.suggestion}`);
-    await ctx.slack
+    // 走插件发要好几秒，不让 agent 干等
+    void ctx.slack
       .postMessage({ channel: ctx.me, text: lines.join("\n") })
-      .catch(() => {});
+      .catch((e: unknown) =>
+        console.error(
+          `[agentd] 给你的 Slack 提醒没发出去：${e instanceof Error ? e.message : String(e)}`,
+        ),
+      );
   }
   return `已交给用户决定（${d.id}）。现在结束本轮，不要再做任何对外动作；用户回答后会带着答复继续。`;
 }
@@ -411,6 +443,30 @@ export async function waitForApproval(
   ctx.ledger.updateTask(ctx.task.id, { waitingFor: `审批：${about}` });
   supersedeOlderWaits(ctx.ledger, ctx.task);
   return `已记下在等这张审批单${instanceErr ? "（审批系统暂时查不了，先按对象状态盯）" : ""}。agentd 每分钟查一次，审批有结果（通过、驳回、撤回或退回）会接着这个会话叫你继续，并带上审批意见。现在结束本轮，最终回复里写清楚做到哪了、审批通过后要接着做什么。`;
+}
+
+/** 登记提好的 MR：合入、部署有进展时，agentd 接着这个会话叫它去 Meegle 收尾 */
+export async function watchMr(
+  ctx: AgentToolContext,
+  args: {
+    url: string;
+    deploys: { env: string; regions: string[] }[];
+    apps: string[];
+    item_ids?: string[];
+  },
+): Promise<string> {
+  const mr = parseMrUrl(args.url);
+  if (!mr) throw new Error("url 要是 GitLab 的 MR 链接（…/-/merge_requests/<号>）");
+  const own = storyIdOf(ctx.task);
+  const itemIds = args.item_ids?.length ? args.item_ids : own ? [own] : [];
+  const { deploys } = args;
+  ctx.ledger.addMrWaits(ctx.task.id, [
+    { url: mr.url, deploys, apps: [...new Set(args.apps)], itemIds },
+  ]);
+  const until = deploys.length
+    ? `合入并部署到 ${deploys.map(deployText).join("、")} 后，会接着这个会话叫你去 Meegle 推进状态、写评论`
+    : "合入后会接着这个会话告诉你";
+  return `已在盯 !${mr.iid}：${until}；流水线或部署失败、MR 被关闭也会叫你。${itemIds.length ? `工作项 ${itemIds.join("、")}。` : "没认出 Meegle 工作项号，有的话带 item_ids 再登记一次。"}不用自己轮询，也不要把「合入 / 部署后推进状态」记成用户的待办，这一轮照常往下做。`;
 }
 
 /** 待办内容是在催用户去处理待决定卡片（点确认、点通过、去「待你决定」里找） */
@@ -685,9 +741,14 @@ export async function proposeDev(
         `${q.blocking ? "卡住了，先定怎么解决" : "还要你定"}：${q.question}${q.options.length ? `（${q.options.join(" / ")}）` : ""}`,
       );
     if (t?.permalink) lines.push(`原消息：${t.permalink}`);
-    await ctx.slack
+    // 走插件发要好几秒，不让 agent 干等
+    void ctx.slack
       .postMessage({ channel: ctx.me, text: lines.join("\n") })
-      .catch(() => {});
+      .catch((e: unknown) =>
+        console.error(
+          `[agentd] 给你的 Slack 提醒没发出去：${e instanceof Error ? e.message : String(e)}`,
+        ),
+      );
   }
   if (d.openQuestions.some((q) => q.blocking))
     return `已把阻塞项交给用户（${d.id}）。现在结束本轮，不要改任何文件；用户会告诉你怎么解决阻塞，或直接给你指示，照做后再重新 propose_dev。`;

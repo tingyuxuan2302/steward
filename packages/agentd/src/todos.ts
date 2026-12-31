@@ -6,9 +6,28 @@ import type {
   WorkspaceRequest,
 } from "@personal-agent/protocol";
 import type { DecisionDeps } from "./decisions.js";
+import type { Ledger } from "./ledger/ledger.js";
 import { claimWorkspace } from "./worktrees.js";
 
+/** 正在发回复的待办：经插件发要好几秒，期间再点不能重复发 */
+const completing = new WeakMap<Ledger, Set<string>>();
+
 export async function completeTodo(
+  ...args: Parameters<typeof processComplete>
+): Promise<Todo> {
+  const [id, , { ledger }] = args;
+  const ids = completing.get(ledger) ?? new Set<string>();
+  completing.set(ledger, ids);
+  if (ids.has(id)) throw new Error("这条正在处理，等它完成");
+  ids.add(id);
+  try {
+    return await processComplete(...args);
+  } finally {
+    ids.delete(id);
+  }
+}
+
+async function processComplete(
   id: string,
   reply: string | null,
   deps: Pick<DecisionDeps, "ledger" | "slack">,

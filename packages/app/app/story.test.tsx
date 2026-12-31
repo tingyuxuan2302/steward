@@ -330,3 +330,81 @@ test('全局任务平铺在项目上面，没有「全局」这一层；排期�
   await app.waitUntil(() => app.requests().some((r) => r.url === `${B}/tasks/sch-sso`))
   await app.waitFor('id:wt-tab-dev')
 })
+
+for (const scheme of ['light', 'dark'] as const)
+  test(`已完成的需求页里也能标记待办、写备注；失败留在表单里，记下后今日页列出来 ${scheme}`, async () => {
+    const made = { ...todo('td-new', 'dev', NAME), detail: '上线一周后看登录成功率' }
+    const app = await start({
+      [`GET ${B}/state`]: { body: { paused: false, running: 0, queued: 0, decisions: 0, slack: { status: 'ok', detail: '' }, stories: stories('2026-12-22T03:00:00.000Z'), version: '0.1.0' } },
+      [`GET ${B}/todos?status=open`]: { body: [] },
+      [`POST ${B}/todos`]: { status: 201, body: made },
+    }, undefined, scheme)
+    await app.press(`id:side-group-${WT.path}`)
+    await app.waitFor('id:story-done')
+    await app.press('id:mark-todo')
+    await app.waitFor('id:mark-todo-form')
+    await shot(app, `mark-todo-${scheme}`)
+    // 内容清空了不能存；取消就收起
+    await app.clear('id:mark-todo-title')
+    expect(app.accessibility('id:mark-todo-save')?.disabled).toBe(true)
+    await app.press('id:mark-todo-cancel')
+    expect(app.shows('id:mark-todo-form')).toBe(false)
+    await app.press('id:mark-todo')
+    await app.type('id:mark-todo-note', made.detail)
+    await app.press('id:mark-todo-save')
+    await app.waitFor('id:mark-todo-done')
+    expect(app.shows('id:mark-todo-form')).toBe(false)
+    await shot(app, `mark-todo-done-${scheme}`)
+    const post = app.requests().find((r) => r.method === 'POST' && r.url === `${B}/todos`)!
+    expect(JSON.parse(post.body as string)).toEqual({ title: NAME, detail: made.detail, taskId: 'dev', remindAt: null })
+    await app.press('id:task-back')
+    await app.waitFor('id:thing-todo:td-new')
+  })
+
+test('标记待办失败：原因写在表单里，写的备注还在', async () => {
+  const app = await start({ [`POST ${B}/todos`]: { status: 500, body: { error: '磁盘满了' } } })
+  await app.press(`id:side-group-${WT.path}`)
+  await app.press('id:mark-todo')
+  await app.type('id:mark-todo-note', '记得看数据')
+  await app.press('id:mark-todo-save')
+  await app.waitFor('id:mark-todo-error')
+  expect(app.shows('id:mark-todo-form')).toBe(true)
+  expect(app.shows('id:mark-todo-done')).toBe(false)
+})
+
+test('标记待办能选提醒时间：带上时间发出去，写明什么时候提醒；到点前收在「以后的待办」；选了还能取消', async () => {
+  const next = new Date()
+  next.setMonth(next.getMonth() + 1, 15)
+  next.setHours(10, 0, 0, 0)
+  const app = await start({
+    [`GET ${B}/todos?status=open`]: { body: [] },
+    [`POST ${B}/todos`]: { status: 201, body: { ...todo('td-at', 'dev', NAME), remindAt: next.toISOString(), remindedAt: null } },
+  })
+  const pick = async () => {
+    await app.press('id:mark-todo-remind-at')
+    await app.waitFor('text:›')
+    await app.press('text:›')
+    await app.waitFor('text:15')
+    await app.wait(300)
+    await shot(app, 'mark-todo-picker')
+    await app.press('text:15')
+    await app.keyboard.press('Escape')
+    await app.waitFor('id:mark-todo-remind-clear')
+  }
+  await app.press(`id:side-group-${WT.path}`)
+  await app.press('id:mark-todo')
+  await pick()
+  await app.press('id:mark-todo-remind-clear')
+  await app.waitFor('text:不提醒')
+  await pick()
+  await shot(app, 'mark-todo-picked')
+  await app.press('id:mark-todo-save')
+  await app.waitFor('id:mark-todo-done')
+  expect(label(app, 'id:mark-todo-done')).toContain('10:00 提醒你')
+  await shot(app, 'mark-todo-timed')
+  const post = app.requests().find((r) => r.method === 'POST' && r.url === `${B}/todos`)!
+  expect(JSON.parse(post.body as string).remindAt).toBe(next.toISOString())
+  await app.press('id:task-back')
+  await app.press('id:today-later')
+  await app.waitFor('id:todo-td-at')
+})

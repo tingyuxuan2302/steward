@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import {
   IGNORED_MARK,
   type Decision,
+  type MeegleCommentTarget,
   type Task,
   type Workspace,
   type WorkspaceRequest,
@@ -11,6 +12,7 @@ import type { Ledger } from "./ledger/ledger.js";
 import { ownOpenTodos, repliedSummary } from "./runner/turn-end.js";
 import { addressed, addresseeOf, unsigned } from "./agent/tools.js";
 import { watchReplies } from "./slack/dm-wait.js";
+import { postComment } from "./meegle/reply.js";
 import { kickstartDevLines, meegleIdOfKey } from "./meegle/develop.js";
 import {
   claimWorkspace,
@@ -34,6 +36,10 @@ export interface DecisionDeps {
       text: string;
       threadTs?: string | null;
     }): Promise<{ channel: string; ts: string }>;
+  } | null;
+  /** 发到 Meegle 工作项的评论区；没接 Meegle 为 null */
+  meegle?: {
+    addComment(target: MeegleCommentTarget, text: string): Promise<unknown>;
   } | null;
   /** config.yaml 的 repos：确认「新开 worktree」时由 agentd 在这里建 */
   repos?: string[];
@@ -68,6 +74,10 @@ const now = () => new Date().toISOString();
 
 /** 正在处理的待决定：新开 worktree 要 fetch、检出，期间卡片还是 pending，不能让同一张卡再被处理一次 */
 const answering = new WeakMap<Ledger, Set<string>>();
+
+/** 这张卡正在处理（你刚点了发送、还没登记完） */
+export const isAnswering = (ledger: Ledger, id: string): boolean =>
+  answering.get(ledger)?.has(id) ?? false;
 
 /** 同一张卡一次只处理一个回答；失败了放开，可以再点 */
 export async function answerDecision(
@@ -106,7 +116,20 @@ async function processAnswer(
       override,
     );
 
-  if (answer.action === "send") {
+  if (answer.action === "send" && d.commentTarget) {
+    if (!deps.meegle) throw new Error("没有接入 Meegle");
+    const r = await postComment(ledger, deps.meegle, d.commentTarget, answer.text!);
+    ledger.recordAction({
+      taskId: d.taskId,
+      kind: "mcp",
+      tool: "meegle.comment（你确认）",
+      inputSummary: answer.text!.replace(/\s+/g, " ").slice(0, 120),
+      input: JSON.stringify({ ...d.commentTarget, text: answer.text }),
+      output: JSON.stringify(r),
+      blocked: false,
+      blockReason: null,
+    });
+  } else if (answer.action === "send") {
     if (!d.replyTarget) throw new Error("没有可回复的会话");
     if (!deps.slack) throw new Error("Slack 未配置");
     const r = await deps.slack.postMessage({
@@ -471,6 +494,8 @@ export function resolveByOwnReplies(
     const t = d.replyTarget;
     // 开发确认不因为你在 Slack 回了一句就收掉（回对方「我看下」不等于定了在哪开发）
     if (!t || d.workspace) continue;
+    // 你刚点了「发送」、还没拿到结果登记成代发：会话里那条就是它，不是你另外回的
+    if (isAnswering(ledger, d.id)) continue;
     // 以触发它的那条消息为起点：agent 查资料期间你可能已经先回了
     // 派生任务（确认开发 / 换 worktree）也带着 trigger，但起点要从它自己提卡片时算，不然你早先回的「我看下」会把它收掉
     const task = ledger.getTask(d.taskId);

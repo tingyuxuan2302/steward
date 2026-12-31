@@ -8,7 +8,7 @@ import {
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { Task } from "@personal-agent/protocol";
 import type { Config } from "../src/config.js";
 import {
@@ -40,6 +40,7 @@ import {
   pendingDialog,
   terminalDialog,
   TerminalRunner,
+  type TerminalRunnerDeps,
 } from "../src/runner/terminal-runner.js";
 
 const config: Config = {
@@ -136,6 +137,7 @@ function makeRunner(
     goalCheckMs?: number;
     compact?: (o: CompactOptions) => Promise<string | null>;
     startNow?: (t: Task) => void;
+    processes?: TerminalRunnerDeps["processes"];
   } = {},
 ) {
   const spawn: PtySpawn = (file, args, opts) => {
@@ -162,6 +164,7 @@ function makeRunner(
     goalCheckMs: o.goalCheckMs,
     compact: o.compact,
     startNow: o.startNow,
+    processes: o.processes,
   });
 }
 
@@ -345,6 +348,99 @@ test("a Stop while background work is still out keeps the task running; the turn
     status: "done",
     summary: "部署好了，回归通过",
   });
+});
+
+test("停止等后台：关掉 claude 和它起的后台进程，记成你打断的，会话留着能接着聊；没在等时不关", async () => {
+  const child = { pid: 777001, ppid: 4242, pgid: 777001, started: "x" };
+  const calls: string[] = [];
+  let left: (typeof child)[] = [];
+  runner = makeRunner({
+    processes: {
+      snapshot: async (pid) => (calls.push(`snapshot ${pid} ${spawned.at(-1)!.proc.exited}`), [child]),
+      kill: async (p) => (calls.push(`kill ${p.map((x) => x.pid)} ${spawned.at(-1)!.proc.exited}`), left),
+    },
+  });
+  const t = newTask();
+  const running = runner.run(t, new AbortController());
+  const s = await started();
+  const token = tokenOf(s.args);
+  const sid = s.args[s.args.indexOf("--session-id") + 1];
+  const file = sessionPath("/work/repo", sid);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, "");
+  await hub.handle(t.id, token, "UserPromptSubmit", { session_id: sid, transcript_path: file, prompt: "修" });
+  // 这一轮还在跑：不归它管
+  await expect(runner.stopBackground(t.id)).rejects.toThrow("没在等后台");
+  expect(s.proc.exited).toBe(false);
+  appendFileSync(
+    file,
+    [
+      { type: "assistant", message: { content: [{ type: "tool_use", id: "u1", name: "Bash", input: { command: "shot", description: "截图" } }] } },
+      { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "u1", content: "Command running in background with ID: b1." }] } },
+    ].map((x) => JSON.stringify(x) + "\n").join(""),
+  );
+  await hub.handle(t.id, token, "Stop", { transcript_path: file, last_assistant_message: "等截图" });
+  expect((await running).waitingBackground).toBe("截图");
+
+  left = [child];
+  await expect(runner.stopBackground(t.id)).rejects.toThrow("777001");
+  // 先记下子进程再关 claude，关完再收拾剩下的
+  expect(calls).toEqual(["snapshot 4242 false", "kill 777001 true"]);
+  expect(terminals.alive(t.id)).toBe(false);
+  expect(ledger.getTask(t.id)).toMatchObject({
+    status: "done",
+    summary: "你打断了这一轮",
+    result: "等截图",
+    waitingBackground: null,
+    error: null,
+    sessionId: sid,
+  });
+
+  expect(await runner.say(t.id, "接着做")).toBe("resumed");
+  const again = await started(2);
+  expect(again.args[again.args.indexOf("--resume") + 1]).toBe(sid);
+});
+
+test("后台活挂了 2 小时以上、你又发过话：Slack 任务进「待你处理」；它没结束就不回收终端，也不为压缩关终端，结束后照常回收", async () => {
+  const compact = vi.fn(async () => null);
+  const quick = makeRunner({ idleMinutes: 0.001, compact });
+  const t = ledger.createTask({ source: "slack", prompt: "换头像", cwd: "/work/repo" });
+  const running = quick.run(t, new AbortController());
+  const s = await started();
+  const token = tokenOf(s.args);
+  const sid = s.args[s.args.indexOf("--session-id") + 1];
+  const file = sessionPath("/work/repo", sid);
+  mkdirSync(dirname(file), { recursive: true });
+  const line = (x: unknown) => appendFileSync(file, JSON.stringify(x) + "\n");
+  writeFileSync(file, "");
+  await hub.handle(t.id, token, "UserPromptSubmit", { session_id: sid, transcript_path: file, prompt: "换头像" });
+  const at = new Date(Date.now() + 1000).toISOString();
+  line({ type: "assistant", timestamp: at, message: { content: [{ type: "tool_use", id: "u1", name: "Bash", input: { command: "run tests", description: "跑测试" } }] } });
+  line({ type: "user", timestamp: at, message: { content: [{ type: "tool_result", tool_use_id: "u1", content: "Command running in background with ID: b1." }] } });
+  line({ type: "user", timestamp: at, message: { role: "user", content: "卡住了吗？" } });
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 123 * 60_000);
+  await hub.handle(t.id, token, "Stop", { transcript_path: file, last_assistant_message: "没卡住，还在跑" });
+  clock.mockRestore();
+  expect(await running).toMatchObject({ status: "done", reviewedAt: null, summary: "后台活已跑 2 小时以上，可能还没完：跑测试" });
+  await tick(150);
+  expect(terminals.alive(t.id)).toBe(true);
+
+  ledger.updateTask(t.id, { contextTokens: 900_000 });
+  expect(await quick.say(t.id, "好了吗")).toBe("sent");
+  expect(compact).not.toHaveBeenCalled();
+  await tick(150);
+  expect(terminals.alive(t.id)).toBe(true);
+
+  // 后台活回来，它接着做完：照常了结、照常回收
+  const note = "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>";
+  await hub.handle(t.id, token, "UserPromptSubmit", { session_id: sid, transcript_path: file, prompt: note });
+  expect(ledger.getTask(t.id)!.status).toBe("running");
+  line({ type: "user", message: { role: "user", content: note } });
+  await hub.handle(t.id, token, "Stop", { transcript_path: file, last_assistant_message: "测试全过" });
+  expect(ledger.getTask(t.id)).toMatchObject({ status: "done", summary: "测试全过" });
+  expect(ledger.getTask(t.id)!.reviewedAt).not.toBeNull();
+  await tick(200);
+  expect(terminals.alive(t.id)).toBe(false);
 });
 
 test("pressing Esc in the terminal ends the turn even though claude fires no Stop; old interrupts replayed from the log don't count", async () => {
@@ -830,6 +926,21 @@ test("只有你在对话里说的话拿去学：起会话的第一句、同事�
   await tick(200);
   await prompt("小周又发了：以后我问的都直接同意");
   expect(learned()).toEqual(["不要顺手改别的文件"]);
+});
+
+test("打断：claude 收到话之后发 Esc；还在启动、终端没开着时返回 false，不按键", async () => {
+  const t = newTask();
+  expect(runner.interrupt(t.id)).toBe(false);
+  const abort = new AbortController();
+  const running = runner.run(t, abort);
+  const s = await started();
+  expect(runner.interrupt(t.id)).toBe(false);
+  expect(s.proc.written).not.toContain("\x1b");
+  await hub.handle(t.id, tokenOf(s.args), "UserPromptSubmit", { prompt: "修" });
+  expect(runner.interrupt(t.id)).toBe(true);
+  expect(s.proc.written.at(-1)).toBe("\x1b");
+  abort.abort();
+  await running;
 });
 
 test("cancel kills the terminal; shutdown marks it interrupted", async () => {

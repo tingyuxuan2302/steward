@@ -35,3 +35,12 @@ test('消息时间用 claude 自己记的，没有才用写进日志的时间', 
   const entry = (seq: number, timestamp?: string) => ({ seq, at: '2026-12-22T10:00:09.000Z', message: { type: 'user', timestamp, message: { content: '你好' } } })
   expect(toChat([entry(1, '2026-12-20T08:00:00.000Z'), entry(2)]).map((i) => i.at)).toEqual(['2026-12-20T08:00:00.000Z', '2026-12-22T10:00:09.000Z'])
 })
+
+test('会话压缩的摘要不显示成你说的话，只留「上下文已压缩」', () => {
+  const items = toChat([
+    { seq: 1, message: { type: 'system', subtype: 'compact_boundary' } },
+    { seq: 2, message: { type: 'user', isCompactSummary: true, message: { content: 'This session is being continued from a previous conversation' } } },
+    { seq: 3, message: { type: 'user', message: { content: '卡住了吗？' } } },
+  ] as never)
+  expect(items.map((i) => ('text' in i ? i.text : i.kind))).toEqual(['上下文已压缩', '卡住了吗？'])
+})

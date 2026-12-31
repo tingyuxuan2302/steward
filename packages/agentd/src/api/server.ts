@@ -163,6 +163,10 @@ export interface ServerDeps {
     reopen?: (taskId: string) => Promise<"already" | "reopened">;
     /** 对话模式发一句话：终端开着就打进去回车，关了就带着它接着会话重起 */
     say?: (taskId: string, text: string) => Promise<"sent" | "resumed">;
+    /** 往终端发 Esc 打断这一轮；claude 还没开始做、Esc 不管用时返回 false */
+    interrupt?: (taskId: string) => boolean;
+    /** 停止等后台：关掉 claude 和它起的后台命令，会话留着 */
+    stopBackground?: (taskId: string) => Promise<void>;
     /** 回答终端里等你确认的那个框（task.pendingConfirm） */
     confirm?: (
       taskId: string,
@@ -330,6 +334,8 @@ const createTodoBody = z.object({
     .nullish(),
   /** 从一条待你决定加的：任务、回复会话和原消息链接都跟着它 */
   decisionId: z.string().trim().min(1).nullish(),
+  /** 在一条对话里标记的：挂在那条对话上，今日页能点回去 */
+  taskId: z.string().trim().min(1).nullish(),
 });
 /** 统一存成 UTC 的 toISOString，到点判断按字符串比较 */
 const isoUtc = (s: string | null | undefined) =>
@@ -567,6 +573,8 @@ export function startServer(
         ledger.listActivity({
           before: before === null ? undefined : Number(before),
           limit: intParam(url.searchParams.get("limit"), 50, 200),
+          skipActions: url.searchParams.get("skip") === "action",
+          tasksOnly: url.searchParams.get("only") === "task",
         }),
       );
     }
@@ -964,11 +972,13 @@ export function startServer(
       const b = parse(createTodoBody, await readJson(req));
       const d = b.decisionId ? ledger.getDecision(b.decisionId) : null;
       if (b.decisionId && !d) throw new HttpError(404, "这条待你决定不存在");
+      if (b.taskId && !ledger.getTask(b.taskId))
+        throw new HttpError(404, "任务不存在");
       return send(
         res,
         201,
         ledger.createTodo({
-          taskId: d?.taskId ?? null,
+          taskId: d?.taskId ?? b.taskId ?? null,
           title: b.title,
           detail: b.detail || null,
           link: b.link || d?.replyTarget?.permalink || null,
@@ -1093,6 +1103,19 @@ export function startServer(
         throw new HttpError(409, e instanceof Error ? e.message : String(e));
       }
     }
+    const stopBg = path.match(/^\/api\/tasks\/([^/]+)\/background\/stop$/);
+    if (stopBg && method === "POST") {
+      if (!deps.terminal?.stopBackground)
+        throw new HttpError(503, "没有开终端模式");
+      const id = decodeURIComponent(stopBg[1]);
+      if (!ledger.getTask(id)) throw new HttpError(404, "任务不存在");
+      try {
+        await deps.terminal.stopBackground(id);
+      } catch (e) {
+        throw new HttpError(409, e instanceof Error ? e.message : String(e));
+      }
+      return send(res, 200, { ok: true });
+    }
     const msgRoute = path.match(/^\/api\/tasks\/([^/]+)\/message$/);
     if (msgRoute && method === "POST") {
       if (!deps.terminal?.say) throw new HttpError(503, "没有开终端模式");
@@ -1202,6 +1225,20 @@ export function startServer(
       return send(res, 200, {
         ok: queue.cancel(decodeURIComponent(cancel[1])),
       });
+    // 你按 Esc 停下它：在跑就打断这一轮；在排队、压缩上下文、启动，就取消（没送到的话留在任务上）
+    const interrupt = path.match(/^\/api\/tasks\/([^/]+)\/interrupt$/);
+    if (interrupt && method === "POST") {
+      const id = decodeURIComponent(interrupt[1]);
+      const t = ledger.getTask(id);
+      if (!t) throw new HttpError(404, "任务不存在");
+      if (t.waitingBackground)
+        throw new HttpError(409, "它刚做完这一步，在等后台任务");
+      if (t.status === "running" && deps.terminal?.interrupt?.(id))
+        return send(res, 200, { ok: true, result: "interrupted" });
+      if ((t.status !== "running" && t.status !== "queued") || !queue.cancel(id))
+        throw new HttpError(409, "它已经停下了");
+      return send(res, 200, { ok: true, result: "cancelled" });
+    }
     const retry = path.match(/^\/api\/tasks\/([^/]+)\/retry$/);
     if (retry && method === "POST") {
       const id = decodeURIComponent(retry[1]);

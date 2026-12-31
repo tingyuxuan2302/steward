@@ -1,10 +1,10 @@
 // agent 在会话里用 Slack 插件（或别的 MCP）亲自发了私信：记成「等对方回复」，对方一回就接着这个会话继续。
-// 插件发的只认私信（D 开头的频道）；reply_slack 和决定卡片「发送」回到的频道线程由 watchReplies 登记，poller 会去读那个线程。
+// 插件发给别人的只认私信（D 开头的频道）；回来源会话（插件或 reply_slack）和决定卡片「发送」回到的频道线程由 watchReplies 登记，poller 会去读那个线程。
 import type { Task } from "@personal-agent/protocol";
 import type { Ledger } from "../ledger/ledger.js";
 
 /** 发消息类工具：mcp__plugin_slack_slack__slack_send_message 之类 */
-const SEND_TOOL = /^mcp__.*slack.*__slack_send_message$/;
+export const SEND_TOOL = /^mcp__.*slack.*__slack_send_message$/;
 
 export interface SentDm {
   channel: string;

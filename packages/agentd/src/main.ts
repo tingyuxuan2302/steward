@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import type { MeegleItem } from '@personal-agent/protocol'
 import { startServer } from './api/server.js'
+import { badged } from './slack/plugin-send.js'
+import { slackPluginKey } from './slack/plugin.js'
 import { ChannelMeegle } from './slack/channel-meegle.js'
 import { loadConfig, watchConfig } from './config.js'
 import { installLaunchd, uninstallLaunchd } from './launchd.js'
@@ -29,7 +31,9 @@ import { WeeklyReport } from './weekly-report.js'
 import { Learner } from './learning/learner.js'
 import { sdkAsk } from './learning/distill.js'
 import { MeeglePoller } from './meegle/poller.js'
+import { MeegleCommentWatcher } from './meegle/comments.js'
 import { ReleaseWatcher } from './release/watcher.js'
+import { MrFollower } from './mr/follow.js'
 import { ApprovalWatcher } from './approval/watcher.js'
 import { objectClient } from './approval/objects.js'
 import { configureApproval } from './approval/settings.js'
@@ -117,7 +121,7 @@ async function runDaemon(): Promise<void> {
   }
   const slackFor = () => {
     const c = poller?.connection()
-    return c ? { poster: c.client, me: c.me } : null
+    return c ? { poster: badged(c.client, c.me, slackPluginKey()), me: c.me } : null
   }
   // 终端模式：claude 在伪终端里跑；输出推给订阅了这个任务终端的客户端
   let server: Awaited<ReturnType<typeof startServer>> | null = null
@@ -211,6 +215,12 @@ async function runDaemon(): Promise<void> {
             return slackFor()
           },
           replyLimiter,
+          get slackPlugin() {
+            return slackPluginKey()
+          },
+          get meegle() {
+            return meegleClient
+          },
           terminals,
           hub,
           spawn: nodePtySpawn,
@@ -248,6 +258,8 @@ async function runDaemon(): Promise<void> {
               hooksDir,
               slack: slackFor(),
               replyLimiter,
+              slackPlugin: slackPluginKey(),
+              meegle: meegleClient,
             },
             abort,
           ),
@@ -307,7 +319,7 @@ async function runDaemon(): Promise<void> {
   const systemPins = new SystemPins(join(paths.root, 'meegle-system.json'), mc.systemPatterns)
   const meegleView = (items: MeegleItem[]) => withWork(systemPins.apply(items, mc.systemRepos), ledger)
   const usage = new UsagePoller()
-  const meegleClient =
+  const meegleClient: MeegleClient | null =
     mc.enabled && mc.projectKey && meegleBin
       ? new MeegleClient(withTokenGuard(meegleExec(meegleBin)), {
           ...mc,
@@ -401,7 +413,8 @@ async function runDaemon(): Promise<void> {
           {
             ledger,
             queue,
-            slack: poller!.connection()?.client ?? null,
+            slack: slackFor()?.poster ?? null,
+            meegle: meegleClient,
             repos: config.repos,
             resolveWorkspace: (req) => resolveWorkspace(config.repos, req),
             ...(terminalRunner
@@ -422,7 +435,7 @@ async function runDaemon(): Promise<void> {
       completeTodo: (id, reply) =>
         completeTodo(id, reply, {
           ledger,
-          slack: poller!.connection()?.client ?? null,
+          slack: slackFor()?.poster ?? null,
         }),
       runTodo: (id, instruction, ws) =>
         runTodo(
@@ -472,6 +485,11 @@ async function runDaemon(): Promise<void> {
         say: async (id, text) => {
           if (!terminalRunner) throw new Error('没有开终端模式')
           return terminalRunner.say(id, text)
+        },
+        interrupt: (id) => terminalRunner?.interrupt(id) ?? false,
+        stopBackground: async (id) => {
+          if (!terminalRunner) throw new Error('没有开终端模式')
+          await terminalRunner.stopBackground(id)
         },
         confirm: (id, allow, edited, form) => {
           if (!terminalRunner) throw new Error('没有开终端模式')
@@ -606,6 +624,24 @@ async function runDaemon(): Promise<void> {
     if (calendar.status().login) void pollCalendar()
   }, LOGIN_RETRY_MS)
 
+  // 评论里找我的：派任务分析、拟回复。登录失效、还没读到过列表时不查
+  const comments =
+    meegleClient && mc.comments.enabled
+      ? new MeegleCommentWatcher({
+          ledger,
+          client: meegleClient,
+          isMyBug: (id) => meegle.items().some((i) => i.kind === 'bug' && i.id === id),
+          worktrees: () => listWorktrees(config.repos),
+          projectKey: mc.projectKey!,
+          defaultCwd: config.defaultCwd,
+          enqueue: (t) => queue.enqueue(t),
+          log: (m) => console.log(m),
+        })
+      : null
+  const commentTimer = setInterval(() => {
+    if (meegle.status().status !== 'off') void comments?.tick()
+  }, mc.comments.pollSeconds * 1000)
+
   void branches.tick()
   const branchTimer = setInterval(() => void branches.tick(), BRANCH_POLL_MS)
 
@@ -617,8 +653,20 @@ async function runDaemon(): Promise<void> {
     complete: (id) => void ledger.completeTodo(id),
     cwd: paths.root,
   })
+  // agent 提的 MR：合入、部署有进展就接着它的会话，去 Meegle 推进状态、写评论
+  const mrs = new MrFollower({
+    ledger,
+    releaseNode: config.meegle.releaseNode,
+    cwd: paths.root,
+    enqueue: (t) => queue.enqueue(t),
+    log: (m) => console.log(m),
+  })
   void release?.tick()
-  const releaseTimer = setInterval(() => void release?.tick(), RELEASE_POLL_MS)
+  void mrs.tick()
+  const releaseTimer = setInterval(() => {
+    void release?.tick()
+    void mrs.tick()
+  }, RELEASE_POLL_MS)
 
   // 任务在等的审批：有结果了接着那个任务的会话做
   const approvals = new ApprovalWatcher({
@@ -698,6 +746,7 @@ async function runDaemon(): Promise<void> {
     clearInterval(meegleLoginRetry)
     clearInterval(meegleLoginCheck)
     clearInterval(meegleBugTimer)
+    clearInterval(commentTimer)
     clearInterval(branchTimer)
     clearInterval(usageTimer)
     clearInterval(releaseTimer)

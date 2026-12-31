@@ -2,7 +2,7 @@ import { Scroll, Text, View, computed, effect, signal } from 'nsh'
 import { Tabs, Tooltip } from 'nsh/base'
 import { getApi } from '../boot'
 import { ActionButton } from './ActionButton'
-import { terminalSessions, upsertTerminalSessions } from '../store'
+import { branches, terminalSessions, upsertTerminalSessions } from '../store'
 import { Toolbar } from './Chrome'
 import { ShellPanes, ShellTab, markFreshShell, openShell, removeShell } from './ShellPanes'
 import { Icon } from './Icon'
@@ -31,7 +31,8 @@ export function TerminalTabs(props: { pick?: () => string | null }) {
       .catch(() => {})
   })
 
-  const sessions = computed(() => [...terminalSessions().values()].filter((s) => s.taskId === null).sort((a, b) => a.createdAt.localeCompare(b.createdAt)))
+  // 空 worktree 里开的也不挂任务，它们在那个 worktree 的页签栏上；worktree 没了才落到这里，免得没处关
+  const sessions = computed(() => [...terminalSessions().values()].filter((s) => s.taskId === null && !branches().get(s.cwd)?.exists).sort((a, b) => a.createdAt.localeCompare(b.createdAt)))
   const current = computed(() => {
     const list = sessions()
     return list.find((s) => s.id === picked()) ?? list[0] ?? null

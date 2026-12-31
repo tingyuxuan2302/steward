@@ -13,9 +13,24 @@ import {
   type GuardDecision,
 } from "../guard/guard.js";
 import { INTERRUPTED_ERROR } from "../ledger/ledger.js";
+import { commentTaskInDev } from "../meegle/comments.js";
 import type { Ledger } from "../ledger/ledger.js";
 import { agentToolServer } from "../agent/server.js";
-import { ReplyLimiter, type SlackPoster } from "../agent/tools.js";
+import {
+  ALREADY_REPLIED,
+  noteReply,
+  prepareReply,
+  ReplyLimiter,
+  type AgentToolContext,
+  type SlackPoster,
+} from "../agent/tools.js";
+import {
+  isSourceReply,
+  leanSlack,
+  sourceArgs,
+  type LeanSlack,
+} from "../slack/plugin.js";
+import { replyTargetOf } from "../slack/reply-target.js";
 import { systemRules } from "../learning/prompt.js";
 import { endTurn } from "./turn-end.js";
 
@@ -58,6 +73,8 @@ export interface RunnerQueryOptions {
   agents?: Record<string, AgentSpec>;
   /** 精简环境，见 isLean */
   lean?: boolean;
+  /** 精简环境里挂 Slack 插件；没装为 null */
+  leanSlack?: LeanSlack | null;
   preToolUse: PreHook;
   postToolUse: PostHook;
   postToolUseFailure: PostFailureHook;
@@ -96,7 +113,7 @@ export const LEAN_TOOLS = ["Bash", "Read", "Grep", "Glob", "Agent"] as const;
 
 /**
  * Slack 分诊任务（还没落到 worktree 开发的）跑精简环境：不加载全局配置（CLAUDE.md、记忆、插件）、
- * 不挂别的 MCP 和 skill，只留 LEAN_TOOLS。完整环境一启动就要 6 万多 token，精简后 1 万出头。
+ * 不挂 skill 和别的 MCP（装了 Slack 插件的只挂它，回消息要用，见 leanSlack），内置工具只留 LEAN_TOOLS。完整环境一启动就要 6 万多 token，精简后 1 万出头。
  */
 export function isLean(
   task: Pick<Task, "source" | "workspace" | "fullEnv">,
@@ -119,6 +136,10 @@ export interface RunnerDeps {
   /** Slack（未配置 token 时为 null）与我的用户 ID */
   slack?: { poster: SlackPoster; me: string } | null;
   replyLimiter?: ReplyLimiter;
+  /** 开着的 Slack 插件（slackPluginKey）：有就用它回来源会话；没有照旧用 reply_slack */
+  slackPlugin?: string | null;
+  /** 自动回 Meegle 评论用；没接 Meegle 为空 */
+  meegle?: AgentToolContext["meegle"];
 }
 
 /** 把 RunnerQueryOptions 映射到真实 Agent SDK（签名见 SDK_NOTES.md）。 */
@@ -129,7 +150,16 @@ export const sdkQuery: QueryFn = ({ prompt, options }) => {
       toolUseId: input.tool_use_id ?? toolUseId,
       cwd: input.cwd,
     });
-    if (d.allow) return {};
+    if (d.allow)
+      return d.updatedInput
+        ? {
+            hookSpecificOutput: {
+              hookEventName: "PreToolUse",
+              permissionDecision: "allow",
+              updatedInput: d.updatedInput,
+            },
+          }
+        : {};
     return {
       hookSpecificOutput: {
         hookEventName: "PreToolUse",
@@ -172,13 +202,18 @@ export const sdkQuery: QueryFn = ({ prompt, options }) => {
       ...(options.lean
         ? {
             settingSources: ["project"],
-            strictMcpConfig: true,
+            ...(options.leanSlack
+              ? { settings: options.leanSlack.settings }
+              : { strictMcpConfig: true }),
             tools: [...LEAN_TOOLS],
             skills: [],
           }
         : { settingSources: ["user", "project"] }),
       // worktree 由派活时指定：不给 agent 进出 worktree 的工具（护栏里也拦）
-      disallowedTools: [...WORKTREE_TOOLS],
+      disallowedTools: [
+        ...WORKTREE_TOOLS,
+        ...(options.leanSlack?.disallowedTools ?? []),
+      ],
       // SDK 是非交互模式，CLI 会忽略全局「Chrome 默认开启」，必须显式传 --chrome 才会挂上 claude-in-chrome
       ...(options.lean ? {} : { extraArgs: { chrome: null } }),
       // 逐字输出：SDK 额外吐 stream_event，runner 只转推给客户端、不进日志
@@ -223,19 +258,75 @@ function stringify(v: unknown): string {
 }
 
 
+const REPLY_CHECK_MS = 20_000;
+
 /** 护栏 + 记账：执行前判定并记「已发起」，执行后回填结果。SDK runner 与终端 runner 共用。 */
 export function toolHooks(
   task: Task,
-  deps: Pick<RunnerDeps, "ledger" | "config" | "currentBranch">,
+  deps: Pick<
+    RunnerDeps,
+    | "ledger"
+    | "config"
+    | "currentBranch"
+    | "slack"
+    | "replyLimiter"
+    | "slackPlugin"
+  >,
   opts: { canAsk?: boolean } = {},
 ): { preToolUse: PreHook; postToolUse: PostHook; postToolUseFailure: PostFailureHook } {
   const { ledger, config } = deps;
+  const limiter = deps.replyLimiter ?? new ReplyLimiter(20);
+  /** 来源会话；没装 Slack 插件为 null（回复走 reply_slack，这里不管） */
+  const source = () =>
+    deps.slackPlugin ? replyTargetOf(ledger.getTask(task.id) ?? task) : null;
+  /** 用插件回来源会话：reply_slack 的那套检查照做，并换成真正要发的正文 */
+  const checkReply = async (
+    input: { message: string },
+    target: NonNullable<ReturnType<typeof source>>,
+  ): Promise<GuardDecision> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const text = await Promise.race([
+        prepareReply(
+          {
+            task: ledger.getTask(task.id) ?? task,
+            ledger,
+            slack: deps.slack?.poster ?? null,
+            me: deps.slack?.me ?? null,
+            limiter,
+            repos: config.repos,
+          },
+          input.message,
+          target,
+        ),
+        // 钩子自己 30 秒超时，超了 claude 会当没有护栏直接发，得赶在它前面拒掉
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("读 Slack 会话超时，过一会再发一次")),
+            REPLY_CHECK_MS,
+          );
+        }),
+      ]);
+      return text === null
+        ? { allow: false, reason: ALREADY_REPLIED }
+        : { allow: true, updatedInput: { ...input, message: text } };
+    } catch (e) {
+      return {
+        allow: false,
+        reason: e instanceof Error ? e.message : String(e),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
   const guardCtx = (meta: HookMeta): GuardContext => ({
     paused: ledger.getPaused(),
     protectedBranches: config.protectedBranches,
     cwd: meta.cwd ?? task.cwd,
     currentBranch: deps.currentBranch,
     canAsk: opts.canAsk,
+    badged: Boolean(deps.slackPlugin),
+    meegleReadOnly: task.source === "meegle" && !commentTaskInDev(ledger, task.id),
     classifyOptions: {
       writeCommandPatterns: config.writeCommandPatterns.map(
         (p) => new RegExp(p),
@@ -249,7 +340,15 @@ export function toolHooks(
   const preToolUse: PreHook = async (tool, input, meta) => {
     let d: GuardDecision;
     try {
-      d = await evaluate(tool, input, guardCtx(meta));
+      const target = source();
+      const reply = isSourceReply(tool, input, target) ? input : null;
+      d = await evaluate(tool, input, {
+        ...guardCtx(meta),
+        sourceVia: target && sourceArgs(target),
+        sourceReply: reply !== null,
+      });
+      if (d.allow && reply) d = await checkReply(reply, target!);
+      if (d.allow && d.updatedInput) input = d.updatedInput;
     } catch (e) {
       d = {
         allow: false,
@@ -336,6 +435,20 @@ export function toolHooks(
     try {
       const dm = sentMessage(tool, input, output);
       if (!dm) return;
+      const t = source();
+      if (
+        t &&
+        dm.channel === t.channel &&
+        (dm.threadTs ?? null) === (t.threadTs ?? null)
+      ) {
+        // 回的是来源会话：和 reply_slack 一样登记，不把任务记成「等待回复」（要等由 agent 自己调 wait_for_reply）
+        noteReply(
+          { ledger, task: ledger.getTask(taskId) ?? task },
+          dm,
+          String((input as { message?: unknown }).message ?? ""),
+        );
+        return;
+      }
       // 频道里发的也要记成代发，不然会被当成你亲手写的
       ledger.markOwnPost(dm.channel, dm.ts);
       if (!dm.channel.startsWith("D")) return;
@@ -404,7 +517,11 @@ export async function runTask(
       me: deps.slack?.me ?? null,
       limiter: deps.replyLimiter ?? new ReplyLimiter(20),
       repos: config.repos,
+      meegle: deps.meegle,
     });
+    const lean = isLean(task);
+    const slack =
+      lean && deps.slackPlugin ? leanSlack(deps.slackPlugin, task.cwd) : null;
     const stream = deps.query({
       prompt,
       options: {
@@ -412,13 +529,15 @@ export async function runTask(
         model,
         mcpServers: { agent: tools },
         agents: codeAnalyst(config.model),
-        lean: isLean(task),
+        lean,
+        leanSlack: slack,
         resume: task.sessionId ?? undefined,
         abortController: abort,
-        appendSystemPrompt: systemRules(ledger, task),
+        appendSystemPrompt: systemRules(ledger, task, Boolean(deps.slackPlugin)),
         env: {
           ...(process.env as Record<string, string>),
           ...gitHookEnv(deps.hooksDir, config.protectedBranches),
+          ...slack?.env,
         },
         preToolUse,
         postToolUse,

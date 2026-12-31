@@ -134,6 +134,19 @@ test('background still out: stays running and marks what it waits on; settling c
   expect(done.waitingBackground).toBeNull()
 })
 
+test('后台活挂了太久：Slack 任务也进「待你处理」并写明；它回来后那一轮照常了结', () => {
+  const t = ledger.createTask({ source: 'slack', prompt: '换头像', cwd: '/' })
+  ledger.updateTask(t.id, { status: 'running' })
+  const stale = { id: 'b1', label: '跑测试', stale: true as const }
+  const r = endTurn(ledger, t.id, '没卡住，还在跑。', {}, [stale])
+  expect(r).toMatchObject({ status: 'done', reviewedAt: null, waitingBackground: null, summary: '后台活已跑 2 小时以上，可能还没完：跑测试' })
+  expect(ledger.unreviewedTasks().map((x) => x.id)).toContain(t.id)
+  // 另有一项还在正常等：仍是执行中，只说在等的那项
+  ledger.updateTask(t.id, { status: 'running' })
+  expect(endTurn(ledger, t.id, '', {}, [stale, { id: 'b2', label: '盯部署' }])).toMatchObject({ status: 'running', waitingBackground: '盯部署' })
+  expect(endTurn(ledger, t.id, '改好了').reviewedAt).not.toBeNull()
+})
+
 const ME = { channel: 'D1', threadTs: null }
 
 test('a card closed by your own Slack reply while it was still working: the turn ends with that as its summary', async () => {

@@ -55,6 +55,8 @@ export interface Config {
     host: string
     serverNode: string
     frontendNode: string
+    /** 生产部署成功后要推进的发布节点 */
+    releaseNode: string
     systemRepos: { new: string | null; old: string | null }
     /** 按标题 / 关联需求猜缺陷属于新 / 老系统的正则（不分大小写）；不配就不猜，只认你手动标的 */
     systemPatterns: { new: string | null; old: string | null }
@@ -62,6 +64,8 @@ export interface Config {
     storyField: string | null
     /** 需求上「技术文档链接」的自定义字段 key；配了才提醒「服务端已贴技术文档」 */
     techDocField: string | null
+    /** 盯我参与的工作项下找我的评论：派任务分析、拟回复，你确认才发 */
+    comments: { enabled: boolean; pollSeconds: number }
   }
   /**
    * 审批系统（自带 MCP + OAuth）。origin 形如 https://approval.example.com，不配就不能用 wait_for_approval。
@@ -128,10 +132,12 @@ const schema = z
         host: z.string().regex(/^[A-Za-z0-9.-]+$/, '只填域名'),
         serverNode: z.string().min(1),
         frontendNode: z.string().min(1),
+        releaseNode: z.string().min(1),
         systemRepos: z.object({ new: z.string().min(1), old: z.string().min(1) }).partial(),
         systemPatterns: z.object({ new: regex, old: regex }).partial(),
         storyField: z.string().regex(/^\w+$/, '只填字段 key'),
         techDocField: z.string().regex(/^\w+$/, '只填字段 key'),
+        comments: z.object({ enabled: z.boolean(), pollSeconds: z.number().int().min(60).max(3600) }).partial().strict(),
       })
       .partial(),
     approval: z
@@ -178,7 +184,7 @@ export async function loadConfig(p: Paths): Promise<Config> {
     calendar: { enabled: true, pollSeconds: 300, calendarIds: ['primary'] },
     weeklyReport: { enabled: true, weekday: 5, time: '18:00' },
     learning: { enabled: true, model: 'sonnet' },
-    meegle: { enabled: true, pollSeconds: 600, projectKey: null, host: 'project.larksuite.com', serverNode: 'Server Development', frontendNode: 'Admin Frontend Development', systemRepos: { new: null, old: null }, systemPatterns: { new: null, old: null }, storyField: null, techDocField: null },
+    meegle: { enabled: true, pollSeconds: 600, projectKey: null, host: 'project.larksuite.com', serverNode: 'Server Development', frontendNode: 'Admin Frontend Development', releaseNode: 'FE Release', systemRepos: { new: null, old: null }, systemPatterns: { new: null, old: null }, storyField: null, techDocField: null, comments: { enabled: true, pollSeconds: 180 } },
     approval: { origin: null, objects: null },
     release: null,
   }
@@ -207,6 +213,7 @@ export async function loadConfig(p: Paths): Promise<Config> {
       ...meegle,
       systemRepos: { ...defaults.meegle.systemRepos, ...meegle?.systemRepos },
       systemPatterns: { ...defaults.meegle.systemPatterns, ...meegle?.systemPatterns },
+      comments: { ...defaults.meegle.comments, ...meegle?.comments },
     },
   }
 }

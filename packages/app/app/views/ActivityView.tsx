@@ -3,43 +3,39 @@ import { Button } from 'nsh/base'
 import type { ActivityItem } from '../../../protocol/src/index'
 import { dayKey, dayLabel, formatClock } from '../format'
 import { go } from '../nav'
+import { rememberSearch } from '../recentSearches'
 import { activity } from '../store'
+import { matches } from './GlobalSearch'
 import { Icon } from './Icon'
 
 const TONE: Record<string, string> = {
-  blocked: 'text-destructive',
   task_failed: 'text-destructive',
-  paused: 'text-warning-text',
-  resumed: 'text-muted-foreground',
   task_done: 'text-foreground',
   task_waiting: 'text-sky-600',
+  task_waiting_you: 'text-warning-text',
 }
 
 const MARK: Record<string, string> = {
   task_created: '派活',
   task_done: '完成',
   task_waiting: '等回复',
+  task_waiting_you: '待跟进',
   task_failed: '失败',
   task_cancelled: '取消',
-  action: '动作',
-  blocked: '拦截',
-  paused: '暂停',
-  resumed: '恢复',
-  decision_requested: '待决定',
-  decision_answered: '已决定',
-  todo_added: '待办',
-  todo_done: '勾掉',
-  todo_reopened: '撤销',
-  todo_reminded: '提醒',
 }
 
-function Row(props: { item: () => ActivityItem }) {
+/** 流水只列会话和任务本身的进展；待办、决定、拦截、工具动作、总开关都不列 */
+const isTaskEvent = (a: ActivityItem) => a.kind in MARK
+
+function Row(props: { item: () => ActivityItem; onOpen: () => void }) {
   return (
     <Button
       testID={`activity-${props.item().id}`}
       onPress={() => {
         const id = props.item().taskId
-        if (id) go({ name: 'task', id })
+        if (!id) return
+        props.onOpen()
+        go({ name: 'task', id })
       }}
       class="flex-row items-start gap-3 border-b border-border px-5 py-2.5 active:bg-muted"
     >
@@ -61,14 +57,14 @@ function Row(props: { item: () => ActivityItem }) {
 
 type Entry = { kind: 'day'; key: string; label: string } | { kind: 'item'; key: string; item: ActivityItem }
 
-/** 原始流水：每一步都在，按天分段。回溯页里的次级视图，平时不摆在面前。 */
+/** 原始流水：按天分段，只有会话和任务的进展。回溯页里的次级视图，平时不摆在面前。 */
 export function ActivityView(props: { q: string }) {
   const entries = computed(() => {
-    const q = props.q.trim().toLowerCase()
+    const q = props.q.trim()
     const out: Entry[] = []
     let day = ''
     for (const a of activity()) {
-      if (q && !a.text.toLowerCase().includes(q)) continue
+      if (!isTaskEvent(a) || !matches(q, a.text)) continue
       const k = dayKey(a.at)
       if (k !== day) {
         day = k
@@ -84,7 +80,7 @@ export function ActivityView(props: { q: string }) {
         <List each={entries()} keyExtractor={(e) => e.key} estimatedItemSize={44} class="flex-1">
           {(e) => (
             <If when={e().kind === 'item' ? (e() as { item: ActivityItem }).item : null} else={<Text class="bg-muted/40 px-5 py-1.5 text-xs font-semibold text-muted-foreground">{(e() as { label: string }).label}</Text>}>
-              {(item) => <Row item={item} />}
+              {(item) => <Row item={item} onOpen={() => rememberSearch(props.q)} />}
             </If>
           )}
         </List>

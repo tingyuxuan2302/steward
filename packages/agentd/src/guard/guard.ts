@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
-import { classify, type ClassifyOptions } from "./classify.js";
+import { classify, isMeegleWrite, type ClassifyOptions } from "./classify.js";
 import {
   basename,
   lex,
@@ -21,11 +21,19 @@ export interface GuardContext {
   classifyOptions?: ClassifyOptions;
   /** 能当场问用户（终端里跑的交互式 claude）：Slack 发消息不直接拒，改成弹确认框让你点头 */
   canAsk?: boolean;
+  /** 装了 Slack 插件时回来源会话要填的参数；给了就不准再用 reply_slack */
+  sourceVia?: string | null;
+  /** 这次调用是用 Slack 插件回本任务的来源会话：不用问，直接放行 */
+  sourceReply?: boolean;
+  /** agentd 自己发的消息也经 Slack 插件（装了插件），带「via Claude」标志 */
+  badged?: boolean;
+  /** 分析 Meegle 评论的任务：不准自己写 Meegle（发评论、推节点、改字段），回复走 reply_meegle_comment（有代码依据）或由你在卡片上点「发送」 */
+  meegleReadOnly?: boolean;
 }
 
 /** ask：放不放行交给用户在终端的确认框里定（只在 canAsk 时出现） */
 export type GuardDecision =
-  | { allow: true; ask?: string }
+  | { allow: true; ask?: string; updatedInput?: Record<string, unknown> }
   | { allow: false; reason: string };
 
 const ALLOW: GuardDecision = { allow: true };
@@ -44,10 +52,16 @@ export const REASONS = {
   gitConfigEnv: "禁止改写 git 配置环境",
   merge: "合并 PR/MR 需要用户亲自操作",
   slackSend: "Slack 消息只能用 reply_slack 回到当前会话",
+  slackSource: (args: string) =>
+    `Slack 消息只能回到当前会话：用 Slack 插件的 slack_send_message，${args}，其余参数不要带`,
+  replyViaPlugin: (args: string) =>
+    `不要用 reply_slack：改用 Slack 插件的 slack_send_message，${args}。插件不可用就用 request_decision 交给用户`,
   slackAsk:
-    "要用你的身份在 Slack 发消息（不是 reply_slack 回当前会话），确认后才会发出",
+    "要用你的身份在 Slack 发消息（不是回当前会话），确认后才会发出",
   slackAskUnbadged:
     "要用你的身份在 Slack 发消息，这条不会带「via Claude」标志（没走 Slack 插件），确认后才会发出",
+  meegleWrite:
+    "这个任务不能写 Meegle：代码里明确查到答案的用 reply_meegle_comment 回；其他要回的用 request_decision，suggestion 写回复正文，用户点「发送」才发；推节点、改字段交给用户",
   worktree: "agent 可以用 git worktree add 新开 worktree，但不能移动、删除 worktree，也不能用 EnterWorktree / ExitWorktree 切换",
   branchSwitch: "不能切换分支：任务的 worktree 和分支是派活时定好的",
   protectedBranch: (b: string) => `禁止推送到受保护分支 ${b}`,
@@ -255,6 +269,8 @@ async function evalWords(
     return evalWords(inner.words, assigns, true, ctx, st, depth);
 
   const values = words.map((t) => t.value);
+  if (ctx.meegleReadOnly && isMeegleWrite(values))
+    return deny(REASONS.meegleWrite);
   const gh = values.findIndex((v) => basename(v) === "gh");
   if (gh >= 0 && values[gh + 1] === "pr" && values[gh + 2] === "merge")
     return deny(REASONS.merge);
@@ -312,15 +328,22 @@ export async function evaluate(
 ): Promise<GuardDecision> {
   const c = classify(tool, input, ctx.classifyOptions);
   if (ctx.paused && c.external) return deny(REASONS.paused);
-  // Slack 只允许通过我们自己的 reply_slack 发，目标由任务决定
+  // 回本任务的来源会话直接放行（装了插件走插件，没装走 reply_slack），发到别处：
   // 你在终端前（交互式 claude）就弹确认框，你点头才发；SDK 无人值守跑的没人能问，一律拒
   const slackWrite = (ask: string = REASONS.slackAsk): GuardDecision =>
     ctx.canAsk
       ? { allow: true, ask }
-      : deny(REASONS.slackSend);
-  // 默认走 Slack 插件（Slack 会标「via Claude」）；这个工具是插件用不了时的备用，确认框里说明不带标志
+      : deny(
+          ctx.sourceVia
+            ? REASONS.slackSource(ctx.sourceVia)
+            : REASONS.slackSend,
+        );
+  if (ctx.sourceReply) return ALLOW;
+  if (tool === "mcp__agent__reply_slack" && ctx.sourceVia)
+    return deny(REASONS.replyViaPlugin(ctx.sourceVia));
+  // 没装 Slack 插件时这个工具发的不带「via Claude」标志，确认框里说明
   if (tool === "mcp__agent__send_slack_message")
-    return ctx.paused ? deny(REASONS.paused) : slackWrite(REASONS.slackAskUnbadged);
+    return ctx.paused ? deny(REASONS.paused) : slackWrite(ctx.badged ? REASONS.slackAsk : REASONS.slackAskUnbadged);
   if (
     c.external &&
     /slack/i.test(tool) &&

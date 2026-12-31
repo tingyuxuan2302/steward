@@ -13,7 +13,19 @@ export type TaskStatus =
   | "done"
   | "failed"
   | "cancelled";
-export type TaskSource = "adhoc" | "slack"; // M3+ 追加 'meegle' | 'calendar'
+/** meegle：Meegle 工作项下有人评论找你 */
+export type TaskSource = "adhoc" | "slack" | "meegle";
+
+/** 回复发到哪个 Meegle 工作项的评论区、@ 谁 */
+export interface MeegleCommentTarget {
+  workItemId: string;
+  /** 工作项链接 */
+  url: string;
+  /** 这批评论里最后一条的时间（毫秒）：之后我回过就不再自动回 */
+  at: number;
+  /** 要回的人，发送时逐个真 @ */
+  to: { userKey: string; name: string; email: string }[];
+}
 
 /** 任务由什么触发；Slack 任务带着回复目标 */
 export interface SlackTrigger {
@@ -53,6 +65,8 @@ export interface Task {
   trigger: SlackTrigger | null;
   /** 不是 Slack 触发的任务（手动派活、确认开发后另起的任务）绑定的 Slack 会话：reply_slack 回到这里 */
   replyTarget: ReplyTarget | null;
+  /** Meegle 评论触发的任务：回复发到哪、@ 谁；其余任务为 null，老版本 agentd 没有 */
+  commentTarget?: MeegleCommentTarget | null;
   cwd: string;
   /** 派活时定下的 worktree；有值时 cwd 就是它的 path，agent 不准另开 worktree、不准切分支 */
   workspace: Workspace | null;
@@ -502,16 +516,18 @@ export interface Decision {
   /** 它建议的回复或做法，可为空 */
   suggestion: string | null;
   replyTarget: ReplyTarget | null;
+  /** Meegle 评论来的：「发送」把 text 发到这个工作项的评论区；老版本 agentd 没有 */
+  commentTarget?: MeegleCommentTarget | null;
   /** 有值表示这是「确认在哪开发」：用户确认（develop）后在这个 worktree 里开工 */
   workspace: Workspace | null;
   /** 开发确认附带的、要你一并拍板的问题（例如「另一处要不要一起改」）；确认开发前必须逐条回答 */
   openQuestions: OpenQuestion[];
   status: DecisionStatus;
-  /** 谁找你：私信对方的名字或 #频道；非 Slack 来源为 null */
+  /** 谁找你：私信对方的名字或 #频道，Meegle 评论为评论的人；其余来源为 null */
   from: string | null;
   /**
-   * send：把 text 直接发到 replyTarget；instruct：把 text 作为指示让任务继续；dismiss：忽略；
-   * replied：你已在 Slack 亲自回复（text 是你发的话）；superseded：同一会话里有了更新的待决定，这条作废；
+   * send：把 text 直接发到 replyTarget（或 commentTarget）；instruct：把 text 作为指示让任务继续；dismiss：忽略；
+   * replied：你已在 Slack（或 Meegle 评论区）亲自回复（text 是你发的话）；superseded：同一会话里有了更新的待决定，这条作废；
    * develop：确认在 workspace 里开发，text 是开发说明（可改过 agent 的计划）；openAnswers 按顺序回答 openQuestions；
    * devTaskId 是另起的开发任务，没另起（原任务接着做）就没有
    */
